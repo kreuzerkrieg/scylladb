@@ -4336,7 +4336,10 @@ void tablet_storage_group_manager::update_effective_replication_map(
         const locator::tablet_id tid = static_cast<locator::tablet_id>(group_id);
         const locator::tablet_info& tinfo = new_tablet_map->get_tablet_info(tid);
         const bool is_pending_replica = !std::ranges::contains(tinfo.replicas, this_replica);
-        const bool tombstone_gc_enabled = !is_pending_replica;
+        // Until a restored tablet is repaired, a tombstone may shadow data held by another replica.
+        const auto* trinfo = new_tablet_map->get_tablet_transition_info(tid);
+        const bool is_being_restored = trinfo && trinfo->transition == locator::tablet_transition_kind::restore;
+        const bool tombstone_gc_enabled = !is_pending_replica && !is_being_restored;
 
         // construct a counter id for use in local counter updates.
         // there is a single replica in a rack, so we can reuse a single counter id for all replicas
