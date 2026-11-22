@@ -106,6 +106,9 @@ struct option {
     // If set, the custom_excpected_description will be used in validation errors.
     config_value (*custom_parser)(std::string_view) = nullptr;
     std::string_view custom_expected_description = "";
+    // Optional, for a text option: the form canonicalize_value() stores for a value that
+    // custom_parser accepted.
+    seastar::sstring (*custom_canonicalizer)(std::string_view) = nullptr;
     option_kind kind = option_kind::native;
     // When set, validate_value() rejects an integer value outside this range. Only valid for
     // an integer option, and the default must fall within it. A db_config option bound to an
