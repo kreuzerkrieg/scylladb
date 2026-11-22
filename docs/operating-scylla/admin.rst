@@ -215,6 +215,36 @@ Do not change the ``uri`` of a name that a keyspace uses. ScyllaDB does not
 move the data: the sstables that it writes after the change go to the new
 address, and the sstables that are at the old address stay there.
 
+The bucket of an endpoint
+=========================
+
+An endpoint entry can have a ``bucket``, for S3 and for GCS:
+
+.. code-block:: yaml
+
+   object_storage_endpoints:
+     - name: primary
+       type: s3
+       uri: https://s3.us-east-1.amazonaws.com
+       aws_region: us-east-1
+       bucket: my-bucket-us-east-1
+
+A keyspace that names no ``bucket`` in its ``STORAGE`` option keeps its data in
+the bucket of its endpoint. With a name that has a different ``uri`` and
+``bucket`` in each datacenter, the nodes of each datacenter keep the data of
+the keyspace in the store and the bucket of their own region.
+
+* A keyspace that names a ``bucket`` uses that bucket on every node, whatever
+  the endpoint says.
+* ScyllaDB rejects ``CREATE KEYSPACE`` with no ``bucket`` if the endpoint has
+  none on the node that receives the statement, and until every node of the
+  cluster is upgraded to a version that supports it.
+* Do not change the ``bucket`` of an endpoint that a keyspace uses. ScyllaDB
+  does not move the data: the sstables that it writes after the change go to
+  the new bucket, and the sstables that are in the old bucket stay there.
+* A node reads the bucket of the endpoint when it first uses a table of the
+  keyspace, so a change of the ``bucket`` takes effect when the node restarts.
+
 .. _admin-object-storage-cql:
 
 Setting the endpoints with CQL
@@ -243,6 +273,7 @@ Obey these rules:
   have ``aws_region``: the ``AWS_DEFAULT_REGION`` of a node is not used for
   a list that applies to all nodes.
 * ``credentials_file`` is a path on each node.
+* An entry can have a ``bucket``; see the section above.
 * ``= NULL`` removes the list, and each node uses its ``scylla.yaml`` list
   again. Do not remove an endpoint that a keyspace uses.
 
@@ -558,7 +589,8 @@ Verifying keyspace storage
                ks |           S3 | {'bucket': 'my-bucket', 'endpoint': 'https://s3.us-east-1.amazonaws.com'}
 
 ``storage_type`` is set only for object-storage keyspaces, to ``S3`` or ``GS``,
-and ``storage_options`` then holds the bucket and endpoint. There is no
+and ``storage_options`` then holds the bucket and endpoint. A keyspace that
+takes the bucket of its endpoint has no ``bucket`` here. There is no
 ``LOCAL`` value: a keyspace that does not appear here, or appears with a null
 ``storage_type``, is not stored on object storage. This table is not a list of
 all keyspaces.
