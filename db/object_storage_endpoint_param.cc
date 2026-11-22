@@ -7,15 +7,19 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
  
+#include <algorithm>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <variant>
 #include <yaml-cpp/yaml.h>
 
 #include <boost/lexical_cast.hpp>
+#include <seastar/util/log.hh>
 
 #include "utils/s3/creds.hh"
 #include "utils/http.hh"
+#include "utils/rjson.hh"
 #include "object_storage_endpoint_param.hh"
 
 using namespace std::string_literals;
@@ -215,6 +219,74 @@ db::object_storage_endpoint_param db::object_storage_endpoint_param::decode(cons
     }
     // TODO: other types
     throw std::invalid_argument(fmt::format("Could not decode object_storage_endpoint_param: {}", boost::lexical_cast<std::string>(node)));
+}
+
+std::string db::object_storage_endpoint_param::canonical_list_json(std::string_view text) {
+    rjson::value doc;
+    try {
+        doc = rjson::parse(text);
+    } catch (...) {
+        throw std::invalid_argument(fmt::format("the value is not JSON: {}", std::current_exception()));
+    }
+    if (!doc.IsArray()) {
+        throw std::invalid_argument("the value is not a list");
+    }
+    for (rapidjson::SizeType i = 0; i < doc.Size(); ++i) {
+        const auto& entry = doc[i];
+        if (!entry.IsObject()) {
+            throw std::invalid_argument(fmt::format("entry {}: not an object", i));
+        }
+        std::unordered_set<std::string_view> keys;
+        for (auto it = entry.MemberBegin(); it != entry.MemberEnd(); ++it) {
+            const auto key = rjson::to_string_view(it->name);
+            if (!keys.insert(key).second) {
+                throw std::invalid_argument(fmt::format("entry {}: the key {} is given twice", i, key));
+            }
+            // What decode() reads as a number and as a boolean; every other member is text.
+            const auto& value = it->value;
+            bool right_type = value.IsString();
+            if (key == "port") {
+                right_type = value.IsUint();
+            } else if (key == "https") {
+                right_type = value.IsBool();
+            }
+            if (!right_type) {
+                throw std::invalid_argument(fmt::format("entry {}: the value of {} has the wrong JSON type", i, key));
+            }
+        }
+    }
+    return rjson::print(doc);
+}
+
+std::vector<db::object_storage_endpoint_param> db::object_storage_endpoint_param::parse_list(std::string_view text) {
+    // Canonical JSON is a subset of YAML that the decoder of scylla.yaml reads as it is.
+    const auto doc = YAML::Load(canonical_list_json(text));
+    std::vector<object_storage_endpoint_param> endpoints;
+    std::unordered_set<std::string> names;
+    for (size_t i = 0; i < doc.size(); ++i) {
+        try {
+            auto ep = decode(doc[i]);
+            // Entries with one address share a client, so they cannot build it differently.
+            auto other = std::ranges::find_if(endpoints, [&ep] (const object_storage_endpoint_param& o) {
+                return o.type() == ep.type() && o.endpoint() == ep.endpoint() && !o.same_client_settings(ep);
+            });
+            if (other != endpoints.end()) {
+                throw std::invalid_argument(fmt::format("it has the address of endpoint {} with other settings", other->key()));
+            }
+            endpoints.push_back(std::move(ep));
+        } catch (...) {
+            throw std::invalid_argument(fmt::format("entry {}: {}", i, std::current_exception()));
+        }
+        // decode() falls back to AWS_DEFAULT_REGION, which differs between nodes, and the
+        // list is applied on all of them.
+        if (endpoints.back().is_s3_storage() && !doc[i]["aws_region"]) {
+            throw std::invalid_argument(fmt::format("entry {}: an S3 entry needs aws_region", i));
+        }
+        if (!names.insert(endpoints.back().key()).second) {
+            throw std::invalid_argument(fmt::format("entry {}: the name {} is used twice", i, endpoints.back().key()));
+        }
+    }
+    return endpoints;
 }
 
 const std::string db::object_storage_endpoint_param::s3_type = "s3";
