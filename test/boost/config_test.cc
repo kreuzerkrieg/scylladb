@@ -1099,6 +1099,58 @@ object_storage_endpoints:
     BOOST_CHECK_EQUAL_COLLECTIONS(names.begin(), names.end(), expected.begin(), expected.end());
 }
 
+SEASTAR_THREAD_TEST_CASE(test_object_storage_endpoint_list_is_strict) {
+    tests::tmp_unset_env no_region_env("AWS_DEFAULT_REGION");
+    auto parse = &object_storage_endpoint_param::parse_list;
+
+    auto endpoints = parse(R"([{"name": "store", "uri": "https://s3.us-east-1.amazonaws.com", "aws_region": "us-east-1"},)"
+                           R"( {"name": "archive", "type": "gs", "uri": "https://storage.googleapis.com"}])");
+    BOOST_REQUIRE_EQUAL(endpoints.size(), 2);
+    BOOST_CHECK_EQUAL(endpoints[0].key(), "store");
+    BOOST_CHECK(endpoints[0].is_s3_storage());
+    BOOST_CHECK_EQUAL(endpoints[1].key(), "archive");
+    BOOST_CHECK(endpoints[1].is_gs_storage());
+    BOOST_CHECK(parse("[]").empty());
+
+    // scylla.yaml skips an entry it cannot decode; here one bad entry fails the whole list.
+    for (auto bad : {
+            R"({"name": "store", "aws_region": "us-east-1"})",
+            R"("store")",
+            R"([{"name": "https://s3.us-east-1.amazonaws.com"}])",
+            R"([{"name": "store", "uri": "s3.us-east-1.amazonaws.com", "aws_region": "us-east-1"}])",
+            R"([{"aws_region": "us-east-1"}])",
+            R"([{"name": "store", "type": "gs", "uri": "default"}, {"name": "store", "type": "gs", "uri": "default"}])",
+            R"([{"name": "a", "type": "gs", "uri": "default", "credentials_file": "/a"},)"
+            R"( {"name": "b", "type": "gs", "uri": "default", "credentials_file": "/b"}])",
+            R"([{"name": "store", "type": "gs")"}) {
+        BOOST_CHECK_THROW(parse(bad), std::invalid_argument);
+    }
+
+    // The value is JSON, not the YAML that scylla.yaml takes, and a member has one JSON type.
+    for (auto bad : {
+            R"([{name: store, type: gs}])",
+            R"([{'name': 'store'}])",
+            R"([{"name":"store",},])",
+            R"([{"name":"store"}] # comment)",
+            R"([&a {"name":"x"}, *a])",
+            R"([1] xyz)",
+            R"({"name":"a","name":"b"})",
+            R"([{"name": "store", "name": "store", "type": "gs", "uri": "default"}])",
+            R"([{"name": null, "type": "gs", "uri": "default"}])",
+            R"([{"name": 123, "type": "gs", "uri": "default"}])",
+            R"([{"name": "store", "uri": "http://127.0.0.1", "port": "9000", "aws_region": "us-east-1"}])",
+            R"([{"name": "store", "uri": "http://127.0.0.1", "https": "false", "aws_region": "us-east-1"}])"}) {
+        BOOST_CHECK_THROW(parse(bad), std::invalid_argument);
+    }
+
+    BOOST_CHECK_EQUAL(object_storage_endpoint_param::canonical_list_json(R"( [ {"name": "store",  "type": "gs", "uri": "default"} ] )"),
+            R"([{"name":"store","type":"gs","uri":"default"}])");
+
+    // The environment of the node that validates the list does not supply the region.
+    tests::tmp_set_env region_env("AWS_DEFAULT_REGION", "us-east-1");
+    BOOST_CHECK_THROW(parse(R"([{"name": "store", "uri": "https://s3.us-east-1.amazonaws.com"}])"), std::invalid_argument);
+}
+
 SEASTAR_THREAD_TEST_CASE(test_parse_object_storage_endpoints_one_entry_broken) {
     tests::tmp_unset_env no_region_env("AWS_DEFAULT_REGION");
     auto cfg_ptr = std::make_unique<config>();
