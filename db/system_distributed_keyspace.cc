@@ -903,6 +903,65 @@ future<> snapshot_table_helper::update_sstable_download_status(sstring snapshot_
                                   cql3::query_processor::cache_internal::no);
 }
 
+std::vector<std::pair<sstring, sstring>> snapshot_table_helper::datacenter_racks(const locator::topology& topo) {
+    std::vector<std::pair<sstring, sstring>> dc_racks;
+    for (const auto& [dc, racks] : topo.get_datacenter_racks()) {
+        for (const auto& rack : racks | std::views::keys) {
+            dc_racks.emplace_back(dc, rack);
+        }
+    }
+    return dc_racks;
+}
+
+future<size_t> snapshot_table_helper::reset_restore_progress(sstring ks, sstring table, std::vector<std::pair<sstring, sstring>> dc_racks,
+                                                             size_t num_token_owners) const {
+    const auto cl = quorum_if_many(num_token_owners);
+    static const sstring snapshots_query = format("SELECT snapshot_name FROM {}.{} WHERE keyspace_name = ? AND table_name = ? ALLOW FILTERING",
+            system_distributed_keyspace::NAME, system_distributed_keyspace::SNAPSHOT_TABLES);
+    static const sstring sstables_query = format("SELECT first_token, sstable_id, downloaded FROM {}.{}"
+            " WHERE snapshot_name = ? AND \"keyspace\" = ? AND \"table\" = ? AND datacenter = ? AND rack = ?",
+            system_distributed_keyspace::NAME, system_distributed_keyspace::SNAPSHOT_SSTABLES);
+    static const sstring reset_query = format("DELETE downloaded FROM {}.{}"
+            " WHERE snapshot_name = ? AND \"keyspace\" = ? AND \"table\" = ? AND datacenter = ? AND rack = ? AND first_token = ? AND sstable_id = ?",
+            system_distributed_keyspace::NAME, system_distributed_keyspace::SNAPSHOT_SSTABLES);
+
+    std::vector<sstring> snapshots;
+    co_await _qp.query_internal(snapshots_query, cl, { ks, table }, 1000, [&] (const cql3::untyped_result_set_row& row) {
+        snapshots.push_back(row.get_as<sstring>("snapshot_name"));
+        return make_ready_future<stop_iteration>(stop_iteration::no);
+    });
+
+    struct partition {
+        const sstring& snapshot;
+        const sstring& dc;
+        const sstring& rack;
+    };
+    std::vector<partition> partitions;
+    for (const auto& snapshot : snapshots) {
+        for (const auto& [dc, rack] : dc_racks) {
+            partitions.push_back(partition{snapshot, dc, rack});
+        }
+    }
+
+    size_t nr_reset = 0;
+    co_await max_concurrent_for_each(partitions, 16, [&] (const partition& p) -> future<> {
+        utils::chunked_vector<std::pair<int64_t, utils::UUID>> downloaded;
+        co_await _qp.query_internal(sstables_query, cl, { p.snapshot, ks, table, p.dc, p.rack }, 1000, [&] (const cql3::untyped_result_set_row& row) {
+            if (row.get_or<bool>("downloaded", false)) {
+                downloaded.emplace_back(row.get_as<int64_t>("first_token"), row.get_as<utils::UUID>("sstable_id"));
+            }
+            return make_ready_future<stop_iteration>(stop_iteration::no);
+        });
+        co_await max_concurrent_for_each(downloaded, 16, [&] (const auto& key) {
+            return _qp.execute_internal(reset_query, cl, internal_distributed_query_state(),
+                    { p.snapshot, ks, table, p.dc, p.rack, key.first, key.second },
+                    cql3::query_processor::cache_internal::yes).discard_result();
+        });
+        nr_reset += downloaded.size();
+    });
+    co_return nr_reset;
+}
+
 future<snapshot_remote_location_entry> snapshot_table_helper::get_snapshot_remote_location(sstring snapshot_name, sstring datacenter, db::consistency_level cl) const {
     static const sstring query = format("SELECT endpoint, bucket, prefix, state FROM {}.{} WHERE snapshot_name = ? AND datacenter = ?", system_distributed_keyspace::NAME, system_distributed_keyspace::SNAPSHOT_REMOTE_LOCATIONS);
     auto rs = co_await _qp.execute_internal(query, cl, internal_distributed_query_state(), {snapshot_name, datacenter}, cql3::query_processor::cache_internal::yes);

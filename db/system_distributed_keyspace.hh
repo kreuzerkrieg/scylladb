@@ -23,6 +23,8 @@
 
 #include <optional>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace cql3 {
 class query_processor;
@@ -44,6 +46,10 @@ struct storage_options;
 
 namespace replica {
     class table;
+}
+
+namespace locator {
+    class topology;
 }
 
 namespace db {
@@ -244,6 +250,16 @@ public:
                                             sstables::sstable_id sstable_id,
                                             dht::token start_token,
                                             is_downloaded downloaded) const;
+
+    /* Clears the download status of every snapshot sstable of ks.table, in every snapshot
+     * which has a snapshot_tables row for it, so the next restore downloads them again.
+     * Must be called when the data of the table goes away (truncate, drop): a restore skips
+     * the sstables marked as downloaded. Uses QUORUM, or ONE in a single-node cluster, where
+     * QUORUM of system_distributed is never reachable. Returns the number of cleared rows. */
+    future<size_t> reset_restore_progress(sstring ks, sstring table, std::vector<std::pair<sstring, sstring>> dc_racks,
+                                          size_t num_token_owners) const;
+
+    static std::vector<std::pair<sstring, sstring>> datacenter_racks(const locator::topology&);
 
     future<snapshot_remote_location_entry> get_snapshot_remote_location(sstring snapshot_name, sstring datacenter, db::consistency_level cl = db::consistency_level::QUORUM) const;
 
