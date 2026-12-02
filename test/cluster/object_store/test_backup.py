@@ -1310,6 +1310,14 @@ async def test_restore_tablets_abort(build_mode: str, manager: ScyllaClusterMana
         assert total > 0, "No sstables were recorded for the snapshot"
         assert downloaded == 0, f"Expected no downloads to complete after abort, but {downloaded} of {total} sstables were downloaded"
 
+        # A new restore of the same snapshot must not be affected by the aborted one (SCYLLADB-4472).
+        logger.info(f'Restore again via {servers[0].ip_addr}')
+        tid = await manager.api.restore_tablets(servers[0].ip_addr, ks, 'test', snap_name, servers[0].datacenter, object_storage.address, object_storage.bucket_name, manifests)
+        status = await manager.api.wait_task(servers[0].ip_addr, tid)
+        assert status is not None and status['state'] == 'done', f"Restore after an aborted one failed: {status}"
+        restored = {x.pk: x.value for x in await cql.run_async(f"SELECT pk, value FROM {ks}.test;")}
+        assert restored == {str(i): i for i in range(num_keys)}, f'Unexpected contents of {ks}.test after the second restore: {len(restored)} rows'
+
 
 @pytest.mark.parametrize("target", ['coordinator', 'replica', 'api'])
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
