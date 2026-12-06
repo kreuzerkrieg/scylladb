@@ -55,9 +55,10 @@ sstable that is already open keeps the client it was opened with. When no entry
 names the old address, the `storage_manager` drops its client from the map.
 
 An entry can have a `bucket`. A keyspace whose storage options name no bucket
-takes the one of its endpoint. The table resolves it on first use and not when
-it is created, because a joining node creates the table before it applies the
-endpoint list that arrives with the same schema. Creating such a keyspace needs
+takes the one of its endpoint. The table reads it from the endpoint each time
+it uses its storage options, and not once when it is created, because a joining
+node creates the table before it applies the endpoint list that arrives with
+the same schema. Creating such a keyspace needs
 the `KEYSPACE_STORAGE_ENDPOINT_BUCKET` cluster feature: a node without it fails
 to load a keyspace that has no bucket.
 

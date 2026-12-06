@@ -242,8 +242,6 @@ the keyspace in the store and the bucket of their own region.
 * Do not change the ``bucket`` of an endpoint that a keyspace uses. ScyllaDB
   does not move the data: the sstables that it writes after the change go to
   the new bucket, and the sstables that are in the old bucket stay there.
-* A node reads the bucket of the endpoint when it first uses a table of the
-  keyspace, so a change of the ``bucket`` takes effect when the node restarts.
 
 .. _admin-object-storage-cql:
 
