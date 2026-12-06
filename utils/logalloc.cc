@@ -36,6 +36,7 @@
 #include "utils/coarse_steady_clock.hh"
 #include "utils/labels.hh"
 
+#include <seastar/util/defer.hh>
 #include <random>
 #include <chrono>
 
@@ -555,9 +556,10 @@ public:
     void setup_background_reclaim(scheduling_group sg, std::chrono::nanoseconds adjust_shares_period) {
         SCYLLA_ASSERT(!_background_reclaimer);
         _background_reclaimer.emplace(sg, adjust_shares_period, [this] (size_t target) {
-            reclaim(target, is_preemptible::yes);
+            background_reclaim(target);
         });
     }
+    void background_reclaim(size_t target);
     // const bool&, so interested parties can save a reference and see updates.
     const bool& sanitizer_report_backtrace() const { return _sanitizer_report_backtrace; }
     void set_sanitizer_report_backtrace(bool rb) { _sanitizer_report_backtrace = rb; }
@@ -1127,6 +1129,27 @@ public:
 private:
     tracker::stats _stats{};
 public:
+    // SCYLLADB-5941 instrumentation: attribute compaction and segment release to the entry point.
+    enum class reclaim_source : unsigned { other, alloc_segment, reserve_refill, seastar_hook, background, std_reserve, count };
+    static constexpr std::array<const char*, size_t(reclaim_source::count)> reclaim_source_names{
+        "other", "alloc_segment", "reserve_refill", "seastar_hook", "background", "std_reserve"};
+    struct debug_stats {
+        uint64_t fallthrough_low_free = 0;
+        uint64_t fallthrough_alloc_failed = 0;
+        uint64_t fallthrough_low_free_bytes = 0;
+        uint64_t fallthrough_alloc_failed_bytes = 0;
+        std::array<uint64_t, size_t(reclaim_source::count)> calls{};
+        std::array<uint64_t, size_t(reclaim_source::count)> segments_compacted{};
+        std::array<uint64_t, size_t(reclaim_source::count)> segments_released{};
+    };
+    debug_stats _dbg;
+    reclaim_source _src = reclaim_source::other;
+    struct source_guard {
+        segment_pool& _p;
+        reclaim_source _old;
+        source_guard(segment_pool& p, reclaim_source s) noexcept : _p(p), _old(std::exchange(p._src, s)) { ++_p._dbg.calls[size_t(s)]; }
+        ~source_guard() { _p._src = _old; }
+    };
     const tracker::stats& statistics() const noexcept { return _stats; }
     inline void on_segment_compaction(size_t used_size) noexcept;
     inline void on_memory_allocation(size_t size) noexcept;
@@ -1293,6 +1316,7 @@ size_t segment_pool::reclaim_segments(size_t target, is_preemptible preempt) {
     }
 
     llogger.debug("Reclaimed {} segments (requested {})", reclaimed_segments, target);
+    _dbg.segments_released[size_t(_src)] += reclaimed_segments;
     timing_guard.set_memory_released(reclaimed_segments * segment::size);
     return reclaimed_segments;
 }
@@ -1325,12 +1349,22 @@ segment* segment_pool::allocate_segment(size_t reserve)
             memory::disable_abort_on_alloc_failure_temporarily dfg;
             auto [seg, idx] = _store.allocate_segment();
             if (!seg) {
+                auto free = memory::free_memory();
+                ++_dbg.fallthrough_alloc_failed;
+                _dbg.fallthrough_alloc_failed_bytes += free;
+                static thread_local logging::logger::rate_limit rl(std::chrono::seconds(10));
+                llogger.log(log_level::warn, rl, "SCYLLADB-5941: segment allocation failed with {} bytes free (non_lsa_reserve {})", free, _store.non_lsa_reserve);
                 continue;
             }
             _lsa_owned_segments_bitmap.set(idx);
             return seg;
         }
-    } while (_tracker.compact_and_evict(reserve, _tracker.reclamation_step() * segment::size, is_preemptible::no));
+        ++_dbg.fallthrough_low_free;
+        _dbg.fallthrough_low_free_bytes += memory::free_memory();
+    } while ([&] {
+        source_guard g(*this, _src == reclaim_source::reserve_refill ? reclaim_source::reserve_refill : reclaim_source::alloc_segment);
+        return _tracker.compact_and_evict(reserve, _tracker.reclamation_step() * segment::size, is_preemptible::no);
+    }());
     return nullptr;
 }
 
@@ -1350,6 +1384,8 @@ void segment_pool::refill_emergency_reserve() {
 }
 
 void segment_pool::ensure_free_segments(size_t n_segments) {
+    auto prev_src = std::exchange(_src, reclaim_source::reserve_refill);
+    auto restore_src = defer([&] () noexcept { _src = prev_src; });
     while (_free_segments < n_segments) {
         auto seg = allocate_segment(n_segments);
         if (!seg) {
@@ -1466,6 +1502,7 @@ void segment_pool::use_standard_allocator_segment_pool_backend(size_t available_
 
 inline void segment_pool::on_segment_compaction(size_t used_size) noexcept {
     _stats.segments_compacted++;
+    _dbg.segments_compacted[size_t(_src)]++;
     _stats.memory_compacted += used_size;
 }
 
@@ -2416,7 +2453,13 @@ void tracker::configure(const config& cfg) {
     _impl->set_sanitizer_report_backtrace(cfg.sanitizer_report_backtrace);
 }
 
+void tracker::impl::background_reclaim(size_t target) {
+    logalloc::segment_pool::source_guard g(*_segment_pool, logalloc::segment_pool::reclaim_source::background);
+    reclaim(target, is_preemptible::yes);
+}
+
 memory::reclaiming_result tracker::reclaim(seastar::memory::reclaimer::request r) {
+    logalloc::segment_pool::source_guard g(_impl->segment_pool(), logalloc::segment_pool::reclaim_source::seastar_hook);
     return reclaim(std::max(r.bytes_to_reclaim, _impl->reclamation_step() * segment::size))
            ? memory::reclaiming_result::reclaimed_something
            : memory::reclaiming_result::reclaimed_nothing;
@@ -2906,7 +2949,27 @@ tracker::impl::impl() : _segment_pool(std::make_unique<logalloc::segment_pool>(*
 
         sm::make_counter("compact_time_ms", [this] { return count_millis(_stats.compact_time); },
                         sm::description("Total time spent in segment compaction, that was not accounted under reclaim_time_ms")),
+
+        sm::make_counter("dbg_fallthrough_low_free", [this] { return _segment_pool->_dbg.fallthrough_low_free; },
+                        sm::description("SCYLLADB-5941: allocate_segment fell through to compaction because free memory was below the non-LSA reserve")),
+        sm::make_counter("dbg_fallthrough_alloc_failed", [this] { return _segment_pool->_dbg.fallthrough_alloc_failed; },
+                        sm::description("SCYLLADB-5941: allocate_segment fell through to compaction because the segment allocation failed")),
+        sm::make_counter("dbg_fallthrough_low_free_bytes", [this] { return _segment_pool->_dbg.fallthrough_low_free_bytes; },
+                        sm::description("SCYLLADB-5941: sum of free memory at low-free fallthroughs")),
+        sm::make_counter("dbg_fallthrough_alloc_failed_bytes", [this] { return _segment_pool->_dbg.fallthrough_alloc_failed_bytes; },
+                        sm::description("SCYLLADB-5941: sum of free memory at failed-allocation fallthroughs")),
     });
+    for (size_t i = 0; i < size_t(logalloc::segment_pool::reclaim_source::count); ++i) {
+        auto src = sm::label("source")(logalloc::segment_pool::reclaim_source_names[i]);
+        _metrics.add_group("lsa", {
+            sm::make_counter("dbg_reclaim_calls", [this, i] { return _segment_pool->_dbg.calls[i]; },
+                            sm::description("SCYLLADB-5941: reclaim entries by source"), {src}),
+            sm::make_counter("dbg_segments_compacted", [this, i] { return _segment_pool->_dbg.segments_compacted[i]; },
+                            sm::description("SCYLLADB-5941: segments compacted by source"), {src}),
+            sm::make_counter("dbg_segments_released", [this, i] { return _segment_pool->_dbg.segments_released[i]; },
+                            sm::description("SCYLLADB-5941: segments released to the std allocator by source"), {src}),
+        });
+    }
 }
 
 tracker::impl::~impl() {
@@ -2982,6 +3045,7 @@ void allocating_section::reserve(tracker::impl& tracker) {
         if (free >= _std_reserve) {
             break;
         }
+        logalloc::segment_pool::source_guard g(pool, logalloc::segment_pool::reclaim_source::std_reserve);
         if (!tracker.reclaim(_std_reserve - free, is_preemptible::no)) {
             throw bad_alloc(format("failed to reclaim {} bytes of memory, while attempting to ensure an std reserve of {}", _std_reserve - free, _std_reserve));
         }
