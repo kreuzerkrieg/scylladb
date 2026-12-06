@@ -9,6 +9,7 @@ import logging
 import time
 
 import pytest
+from cassandra import InvalidRequest
 from cassandra.protocol import ConfigurationException
 
 from test.pylib.object_storage import format_tuples
@@ -60,6 +61,11 @@ async def test_keyspace_on_endpoint_from_cluster_config(manager: ScyllaClusterMa
     await manager.api.flush_keyspace(server.ip_addr, 'ks')
     read = "SELECT value FROM ks.test WHERE name = 'key' BYPASS CACHE;"
     assert cql.execute(read).one().value == 1, 'Unexpected value before the restart'
+
+    # A list without the endpoint of the keyspace would leave no node able to load it.
+    other = json.dumps([{**base, 'name': 'other', 'uri': base['name']}])
+    with pytest.raises(InvalidRequest, match="Keyspace 'ks' uses the object storage endpoint 'store'"):
+        await cql.run_async(f"ALTER CLUSTER WITH object_storage_endpoints = '{other}'")
 
     await manager.server_restart(server.server_id)
     cql, _ = await manager.get_ready_cql([server])
