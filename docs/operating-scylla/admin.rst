@@ -231,9 +231,6 @@ in ``scylla.yaml``, on one line:
      '[{"name": "store", "type": "s3", "uri": "https://s3.us-east-1.amazonaws.com", "aws_region": "us-east-1"}]';
 
 You can set the option for the cluster only, so every node gets the same list.
-For a cluster in which each datacenter uses the storage of its own region, set
-the endpoints in the ``scylla.yaml`` of the nodes: use the same name with a
-different ``uri`` in each datacenter.
 
 Obey these rules:
 
@@ -243,8 +240,12 @@ Obey these rules:
   have ``aws_region``: the ``AWS_DEFAULT_REGION`` of a node is not used for
   a list that applies to all nodes.
 * ``credentials_file`` is a path on each node.
+* ScyllaDB rejects a list that does not have an endpoint that a keyspace
+  uses, with the type that the keyspace uses.
 * ``= NULL`` removes the list, and each node uses its ``scylla.yaml`` list
-  again. Do not remove an endpoint that a keyspace uses.
+  again. ScyllaDB does not examine the ``scylla.yaml`` lists: before you
+  remove the list, make sure that each node has the endpoints that the
+  keyspaces use.
 
 To see the endpoints that a node uses, query ``system.config`` on that node:
 
