@@ -45,6 +45,12 @@ namespace utils::gcp::storage {
      */
     using object_metadata = std::unordered_map<std::string, std::string>;
 
+    // SCYLLADB-5941 experiment: upload sink chunks as parallel temporary objects joined
+    // by compose, instead of one sequential resumable session. Set before any sink exists.
+    extern bool parallel_composite_uploads;
+    // compose accepts at most 32 sources per request; lowered only by tests
+    extern size_t composite_max_sources;
+
     struct object_info {
         std::string name;
         std::string content_type;

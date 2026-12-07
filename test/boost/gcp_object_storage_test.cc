@@ -122,6 +122,13 @@ static future<> create_object_of_size(storage::client& c
     co_await sink.close();
 }
 
+// The resumable-session tests below inject faults into a session, which only that path has.
+struct resumable_uploads_only {
+    bool saved = storage::parallel_composite_uploads;
+    resumable_uploads_only() { storage::parallel_composite_uploads = false; }
+    ~resumable_uploads_only() { storage::parallel_composite_uploads = saved; }
+};
+
 static future<> compare_stream_data(seastar::input_stream<char>& is1, seastar::input_stream<char>& is2, size_t total) {
     uint64_t read = 0;
     while (!is1.eof()) {
@@ -463,6 +470,7 @@ SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_resend_unacknowledged_chunk, local_gc
     if (!needs_upload_validator(*this)) {
         co_return;
     }
+    resumable_uploads_only resumable;
 
     co_await inject(*this, "unacknowledged_chunks", 1);
 
@@ -487,6 +495,7 @@ SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_failed_upload_error_survives_cancel, 
     if (!needs_upload_validator(*this)) {
         co_return;
     }
+    resumable_uploads_only resumable;
 
     auto name = make_name();
     objects_to_delete.emplace_back(name);
@@ -529,6 +538,7 @@ SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_cancelled_upload_is_not_an_error, loc
     if (!needs_upload_validator(*this)) {
         co_return;
     }
+    resumable_uploads_only resumable;
 
     auto name = make_name();
     objects_to_delete.emplace_back(name);
@@ -580,6 +590,7 @@ SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_stalled_upload_gives_up, local_gcs_wr
     if (!needs_upload_validator(*this)) {
         co_return;
     }
+    resumable_uploads_only resumable;
 
     auto name = make_name();
     objects_to_delete.emplace_back(name);
@@ -609,6 +620,7 @@ SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_upload_fails_when_session_falls_behin
     if (!needs_upload_validator(*this)) {
         co_return;
     }
+    resumable_uploads_only resumable;
 
     auto name = make_name();
     objects_to_delete.emplace_back(name);
@@ -791,6 +803,44 @@ SEASTAR_FIXTURE_TEST_CASE(test_merge_objects, local_gcs_wrapper, *check_gcp_stor
     co_await compare_object_data(env, name, std::move(bufs));
 }
 
+
+static future<size_t> count_composite_leftovers(const local_gcs_wrapper& env) {
+    auto infos = co_await env.client().list_objects(env.bucket, "pcu-tmp/");
+    co_return infos.size();
+}
+
+// SCYLLADB-5941: an object of several 8M chunks is uploaded as parallel parts joined by
+// compose, and no part outlives the upload.
+SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_composite_upload, local_gcs_wrapper, *check_gcp_storage_test_enabled()) {
+    BOOST_REQUIRE(storage::parallel_composite_uploads);
+    co_await test_read_write_helper(*this, 3*8*1024*1024 + 12345);
+    BOOST_REQUIRE_EQUAL(co_await count_composite_leftovers(*this), 0u);
+}
+
+// More parts than one compose takes need a tree of composes. Lowering the per-request
+// limit to 2 gets a three-level tree from 5 parts without uploading 33 chunks.
+SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_composite_upload_nested, local_gcs_wrapper, *check_gcp_storage_test_enabled()) {
+    auto saved = std::exchange(storage::composite_max_sources, 2);
+    auto restore = defer([saved] () noexcept { storage::composite_max_sources = saved; });
+    co_await test_read_write_helper(*this, 4*8*1024*1024 + 777, 256*1024);
+    BOOST_REQUIRE_EQUAL(co_await count_composite_leftovers(*this), 0u);
+}
+
+// Metadata is set by the final compose, so an object that carries it goes through
+// compose even when it fits in one chunk.
+SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_composite_upload_metadata, local_gcs_wrapper, *check_gcp_storage_test_enabled()) {
+    auto& c = client();
+    auto name = make_name();
+    objects_to_delete.emplace_back(name);
+    auto sink = c.create_upload_sink(bucket, name, {{"key", "value"}});
+    co_await write_object_of_size(sink, 1000);
+    co_await sink.close();
+    auto infos = co_await c.list_objects(bucket, name);
+    BOOST_REQUIRE_EQUAL(infos.size(), 1u);
+    BOOST_REQUIRE_EQUAL(infos[0].size, 1000u);
+    BOOST_REQUIRE_EQUAL(infos[0].metadata.at("key"), "value");
+    BOOST_REQUIRE_EQUAL(co_await count_composite_leftovers(*this), 0u);
+}
 
 SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_read_large_object_iov, local_gcs_wrapper, *check_gcp_storage_test_enabled()) {
     auto& c = client();
@@ -1028,13 +1078,15 @@ SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_metrics, local_gcs_wrapper, *check_gc
     c.register_metrics({.type = "gs", .endpoint = "test", .class_name = "all"});
 
     auto puts = gs_metric("total_put_requests");
+    auto posts = gs_metric("total_post_requests");
     auto gets = gs_metric("total_get_requests");
     auto bytes_before = c.bytes();
 
     constexpr size_t object_size = 1024 * 1024;
     co_await test_read_write_helper(env, object_size);
 
-    BOOST_REQUIRE_GT(gs_metric("total_put_requests"), puts);
+    // a composite upload sends its parts with POST, a resumable one with PUT
+    BOOST_REQUIRE_GT(gs_metric("total_put_requests") + gs_metric("total_post_requests"), puts + posts);
     BOOST_REQUIRE_GT(gs_metric("total_get_requests"), gets);
     auto bytes_after = c.bytes();
     BOOST_REQUIRE_GE(bytes_after.written - bytes_before.written, object_size);

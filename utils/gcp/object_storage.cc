@@ -19,6 +19,7 @@
 
 #include <seastar/core/align.hh>
 #include <seastar/core/gate.hh>
+#include <seastar/core/loop.hh>
 #include <seastar/core/metrics.hh>
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/sleep.hh>
@@ -35,6 +36,7 @@
 #include "utils/object_storage_metrics.hh"
 #include "utils/overloaded_functor.hh"
 #include "utils/assert.hh"
+#include "utils/UUID.hh"
 
 static logger gcp_storage("gcp_storage");
 
@@ -96,6 +98,12 @@ static auto parse_rfc3339(const std::string& s) {
     return t;
 }
 
+bool utils::gcp::storage::parallel_composite_uploads = true;
+size_t utils::gcp::storage::composite_max_sources = 32;
+
+// parts of one object in flight at once; memory is bounded separately by the client's lease
+static constexpr size_t composite_part_concurrency = 8;
+
 class utils::gcp::storage::client::object_data_sink : public data_sink_impl {
     shared_ptr<impl> _impl;
     std::string _bucket;
@@ -112,14 +120,20 @@ class utils::gcp::storage::client::object_data_sink : public data_sink_impl {
     seastar::semaphore _semaphore;
     std::exception_ptr _exception;
     seastar::abort_source* _as;
+    bool _composite;
+    std::string _tmp_prefix;
+    // temporary objects to delete at close, the uploaded parts first, in object order
+    std::vector<std::string> _parts;
 public:
     object_data_sink(shared_ptr<impl> i, std::string_view bucket, std::string_view object_name, rjson::value metadata, seastar::abort_source* as)
         : _impl(i)
         , _bucket(bucket)
         , _object_name(object_name)
         , _metadata(std::move(metadata))
-        , _semaphore(1)
+        , _semaphore(parallel_composite_uploads ? composite_part_concurrency : 1)
         , _as(as)
+        , _composite(parallel_composite_uploads)
+        , _tmp_prefix(fmt::format("pcu-tmp/{}", utils::make_random_uuid()))
     {}
     future<> put(std::span<temporary_buffer<char>> bufs) override {
         for (auto&& buf : bufs) {
@@ -134,6 +148,10 @@ public:
         if (!std::exchange(_closed, true)) {
             co_await flush();
             co_await _gate.close();
+            if (_composite) {
+                co_await finish_composite();
+                co_return;
+            }
             try {
                 if (!_exception && !_completed) {
                     co_await check_upload();
@@ -174,6 +192,11 @@ public:
     future<session_status> query_session();
     future<> remove_upload();
     future<> adjust_memory_limit(size_t);
+    future<> do_part_upload(std::deque<temporary_buffer<char>>, std::string name, size_t len, bool direct);
+    future<> compose(std::string dest, std::vector<std::string> sources, rjson::value destination);
+    future<> compose_parts();
+    future<> delete_part(std::string name);
+    future<> finish_composite();
     future<> maybe_do_upload(bool force) {
         auto total = std::accumulate(_buffers.begin(), _buffers.end(), size_t{}, [](size_t s, auto& buf) {
             return s + buf.size();
@@ -215,6 +238,17 @@ public:
             }
             SCYLLA_ASSERT(std::accumulate(bufs.begin(), bufs.end(), size_t{}, [](size_t s, auto& buf) { return s + buf.size(); }) == total);
             _accumulated += total;
+            if (_composite) {
+                // A whole object in one chunk needs no compose, unless it carries metadata,
+                // which only compose sets here.
+                auto direct = final && _parts.empty() && _metadata.IsNull();
+                auto name = direct ? _object_name : fmt::format("{}/{}", _tmp_prefix, _parts.size());
+                if (!direct) {
+                    _parts.push_back(name);
+                }
+                (void)do_part_upload(std::move(bufs), std::move(name), total, direct);
+                co_return;
+            }
             // allow this in background
             (void)do_single_upload(std::move(bufs), start, total, final);
         }
@@ -983,6 +1017,140 @@ future<> utils::gcp::storage::client::object_data_sink::do_single_upload(std::de
             );
             break;
         }
+    }
+}
+
+// Upload one part as an object of its own, or the whole object when it fits in one chunk.
+// https://cloud.google.com/storage/docs/parallel-composite-uploads
+future<> utils::gcp::storage::client::object_data_sink::do_part_upload(std::deque<temporary_buffer<char>> bufs, std::string name, size_t len, bool direct) {
+    auto mine_held = std::exchange(_mem_held, {});
+    auto h = _gate.hold();
+    auto sem_units = co_await seastar::get_units(_semaphore, 1);
+
+    if (_exception) {
+        co_return;
+    }
+
+    try {
+        auto path = fmt::format("/upload/storage/v1/b/{}/o?uploadType=media&name={}", _bucket, seastar::http::internal::url_encode(name));
+        body_variant body = len == 0 ? body_variant(""s) : body_variant(std::make_pair([&](output_stream<char>&& os_in) -> future<> {
+            auto os = std::move(os_in);
+            for (auto& buf : bufs) {
+                co_await os.write(buf.share());
+            }
+            co_await os.flush();
+            co_await os.close();
+        }, len));
+
+        gcp_storage.debug("{}:{} upload part {} ({} bytes)", _bucket, _object_name, name, len);
+
+        auto res = co_await _impl->send_with_retry(path
+            , GCP_OBJECT_SCOPE_READ_WRITE
+            , std::move(body)
+            , "application/octet-stream"s
+            , httpclient::method_type::POST
+            , {}
+            , _as
+        );
+
+        switch (res.result()) {
+        case status_type::ok:
+        case status_type::created:
+            _impl->count_write_bytes(len);
+            if (direct) {
+                _completed = true;
+            }
+            co_return;
+        default:
+            throw failed_upload_error(int(res.result()), get_gcp_error_message(res.body()));
+        }
+    } catch (...) {
+        _exception = std::current_exception();
+        gcp_storage.warn("Exception in upload of {}:{} part {} ({} bytes): {}", _bucket, _object_name, name, len, _exception);
+    }
+}
+
+// https://cloud.google.com/storage/docs/composing-objects
+future<> utils::gcp::storage::client::object_data_sink::compose(std::string dest, std::vector<std::string> sources, rjson::value destination) {
+    rjson::value request = rjson::empty_object();
+    rjson::value source_objects = rjson::empty_array();
+    for (auto& src : sources) {
+        rjson::value obj = rjson::empty_object();
+        rjson::add(obj, "name", src);
+        rjson::push_back(source_objects, std::move(obj));
+    }
+    rjson::add(request, "sourceObjects", std::move(source_objects));
+    rjson::add(request, "destination", std::move(destination));
+
+    auto path = fmt::format("/storage/v1/b/{}/o/{}/compose", _bucket, seastar::http::internal::url_encode(dest));
+    gcp_storage.debug("{}:{} compose {} parts into {}", _bucket, _object_name, sources.size(), dest);
+
+    auto res = co_await _impl->send_with_retry(path
+        , GCP_OBJECT_SCOPE_READ_WRITE
+        , rjson::print(request)
+        , APPLICATION_JSON
+        , httpclient::method_type::POST
+        , {}
+        , _as
+    );
+
+    if (res.result() != status_type::ok) {
+        throw failed_upload_error(int(res.result()), fmt::format("{}:{} compose of {} parts into {} failed: {}"
+            , _bucket, _object_name, sources.size(), dest, get_gcp_error_message(res.body())
+        ));
+    }
+}
+
+// Join the parts into the destination, a tree of composes when there are more than one
+// request takes.
+future<> utils::gcp::storage::client::object_data_sink::compose_parts() {
+    auto names = _parts;
+    for (size_t level = 0; names.size() > composite_max_sources; ++level) {
+        std::vector<std::pair<std::string, std::vector<std::string>>> groups;
+        std::vector<std::string> next;
+        for (size_t i = 0; i < names.size(); i += composite_max_sources) {
+            auto dest = fmt::format("{}/c{}-{}", _tmp_prefix, level, i / composite_max_sources);
+            auto end = std::min(names.size(), i + composite_max_sources);
+            groups.emplace_back(dest, std::vector<std::string>(names.begin() + i, names.begin() + end));
+            next.push_back(dest);
+            _parts.push_back(dest);
+        }
+        co_await max_concurrent_for_each(groups, composite_part_concurrency, [this] (auto& g) {
+            return compose(g.first, g.second, rjson::empty_object());
+        });
+        names = std::move(next);
+    }
+    co_await compose(_object_name, std::move(names), _metadata.IsNull() ? rjson::empty_object() : rjson::copy(_metadata));
+    _completed = true;
+    gcp_storage.debug("{}:{} completed ({} bytes, {} parts)", _bucket, _object_name, _accumulated, _parts.size());
+}
+
+future<> utils::gcp::storage::client::object_data_sink::delete_part(std::string name) {
+    try {
+        auto path = fmt::format("/storage/v1/b/{}/o/{}", _bucket, seastar::http::internal::url_encode(name));
+        auto res = co_await _impl->send_with_retry(path, GCP_OBJECT_SCOPE_READ_WRITE, ""s, ""s, httpclient::method_type::DELETE, {}, _as);
+        if (res.result() != status_type::ok && res.result() != status_type::no_content) {
+            gcp_storage.debug("Could not delete part {}:{}: {}", _bucket, name, res.result());
+        }
+    } catch (...) {
+        // a part whose upload failed may not exist
+        gcp_storage.debug("Could not delete part {}:{}: {}", _bucket, name, std::current_exception());
+    }
+}
+
+future<> utils::gcp::storage::client::object_data_sink::finish_composite() {
+    if (!_exception && !_completed) {
+        try {
+            co_await compose_parts();
+        } catch (...) {
+            _exception = std::current_exception();
+        }
+    }
+    co_await max_concurrent_for_each(_parts, composite_part_concurrency, [this] (const std::string& name) {
+        return delete_part(name);
+    });
+    if (_exception) {
+        std::rethrow_exception(std::exchange(_exception, {}));
     }
 }
 

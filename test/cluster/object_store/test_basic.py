@@ -373,8 +373,10 @@ async def get_object_storage_put_requests(server_ip, storage_type: str) -> float
     label = storage_type.lower()
     metrics = await ScyllaMetricsClient().query(server_ip)
     puts = metrics.get('scylla_object_storage_total_put_requests', {'type': label})
-    assert puts is not None, f'No scylla_object_storage_total_put_requests for type={label}'
-    return puts
+    # SCYLLADB-5941 experiment: parallel composite GCS uploads send their parts with POST
+    posts = metrics.get('scylla_object_storage_total_post_requests', {'type': label})
+    assert puts is not None or posts is not None, f'No scylla_object_storage_total_put/post_requests for type={label}'
+    return (puts or 0) + (posts or 0)
 
 
 async def get_object_storage_written_bytes(server_ip, storage_type: str) -> float:
