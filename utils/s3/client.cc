@@ -30,6 +30,7 @@
 #include <seastar/core/sleep.hh>
 #include <seastar/core/units.hh>
 #include <seastar/core/temporary_buffer.hh>
+#include <seastar/coroutine/as_future.hh>
 #include <seastar/coroutine/exception.hh>
 #include <seastar/coroutine/parallel_for_each.hh>
 #include <seastar/util/short_streams.hh>
@@ -2071,7 +2072,13 @@ auto client::download_source::request_body() -> future<external_body> {
         auto f = xb.done.get_future();
         p->set_value(std::move(xb));
         p.reset();
-        co_await std::move(f);
+        // get() fails `done` when reading the body fails, and asks for the rest with a new
+        // request. A retry of this one would run this handler again with `p` gone.
+        auto done = co_await coroutine::as_future(std::move(f));
+        if (done.failed()) {
+            co_await coroutine::return_exception_ptr(std::make_exception_ptr(aws::aws_exception(aws::aws_error(
+                aws::aws_error_type::UNKNOWN, seastar::format("{}", done.get_exception()), utils::http::retryable::no))));
+        }
     }, whole_or_ranged_object, _as).handle_exception([&p] (auto ex) {
         if (p.has_value()) {
             p->set_exception(std::move(ex));
