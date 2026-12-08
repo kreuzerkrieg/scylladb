@@ -313,6 +313,11 @@ async def storage(request: pytest.FixtureRequest, object_storage_factory: Storag
     return await object_storage_factory(request.param)
 
 
+@pytest.fixture(params=["s3", "gs"])
+async def object_storage(request: pytest.FixtureRequest, object_storage_factory: StorageFactory) -> Storage:
+    return await object_storage_factory(request.param)
+
+
 @pytest.fixture
 def storage_config(storage: Storage | None) -> FeatureConfig:
     """Express the storage fixture's backend as a FeatureConfig.
