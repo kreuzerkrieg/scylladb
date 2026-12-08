@@ -1357,6 +1357,7 @@ private:
         if (_tag) {
             req._headers["x-amz-tagging"] = seastar::format("{}={}", _tag->key, _tag->value);
         }
+        req._headers["Content-Length"] = "0";
         req._headers["x-amz-copy-source"] = uri_encode_path(_source_object);
         if (!_metadata.empty()) {
             req._headers["x-amz-metadata-directive"] = "REPLACE";
@@ -1508,6 +1509,8 @@ future<> client::multipart_upload::start_upload() {
     s3l.trace("POST uploads {} (tag {})", _object_name, seastar::value_of([this] { return _tag ? _tag->key + "=" + _tag->value : "none"; }));
     auto rep = http::request::make("POST", _client->_host, _object_name);
     rep.set_query_param("uploads", "");
+    // GCS's XML API answers any body-less POST or PUT without Content-Length with 411.
+    rep._headers["Content-Length"] = "0";
     if (_tag) {
         rep._headers["x-amz-tagging"] = seastar::format("{}={}", _tag->key, _tag->value);
     }
@@ -1587,6 +1590,7 @@ future<> client::multipart_upload::copy_part(sstring source_object, std::optiona
     auto req = http::request::make("PUT", _client->_host, _object_name);
     req.set_query_param("partNumber", seastar::format("{}", part_number + 1));
     req.set_query_param("uploadId", _upload_id);
+    req._headers["Content-Length"] = "0";
     req._headers["x-amz-copy-source"] = uri_encode_path(source_object);
     if (source_range) {
         req._headers["x-amz-copy-source-range"] = source_range->to_header_string();
