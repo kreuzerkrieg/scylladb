@@ -110,3 +110,4 @@ If you are a developer working on Scylla, please read the [developer guidelines]
 [Slack channel]: http://slack.scylladb.com/
 
 [Developers mailing list]: https://groups.google.com/forum/#!forum/scylladb-dev
+
