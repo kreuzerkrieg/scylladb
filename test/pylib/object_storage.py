@@ -14,19 +14,17 @@ import contextlib
 import logging
 import os
 import urllib.parse
-import urllib.request
 import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 
-import boto3
 import pytest
 import requests
 
 from test.pylib.host_registry import HostRegistry
-from test.pylib.s3mock_server import S3MockServer, create_bucket, create_conf
+from test.pylib.s3mock_server import S3MockServer, create_conf
 from test.pylib.skip_types import skip_env
 
 
@@ -39,7 +37,6 @@ class StoredObject:
 
 
 type StorageKind = Literal["s3", "gs"]
-type Storage = S3Server | GSFront
 type StorageFactory = Callable[[StorageKind], Awaitable[Storage]]
 
 
@@ -73,68 +70,95 @@ def _make_bucket_name(test_name: str) -> str:
     return f"{name}-{suffix}"
 
 
-class S3Server:
-    def __init__(self, address: str, port: int, acc_key: str, secret_key: str, region: str, bucket_name):
-        self.ip = address
-        self.port = port
-        self.address = f'http://{self.ip}:{self.port}'
-        self.acc_key = acc_key
-        self.secret_key = secret_key
-        self.region = region
-        self.bucket_name = bucket_name
+class Storage:
+    """A bucket of the test's own on the run's object-storage server.
+
+    The kind only says which protocol Scylla speaks to it. The test server
+    serves the same buckets over S3 and GCS, so the test itself always uses
+    the GCS JSON API, which needs no credentials."""
+    def __init__(self, kind: StorageKind, test_name: str):
+        s3_address = os.environ.get(S3MockServer.ENV_ADDRESS)
+        gs_endpoint = os.environ.get(S3MockServer.ENV_GS_ADDRESS)
+        if s3_address is None or gs_endpoint is None:
+            # test.py starts one for the whole run, see start_3rd_party_services().
+            raise RuntimeError(f'No object-storage server: set {S3MockServer.ENV_ADDRESS} and {S3MockServer.ENV_GS_ADDRESS}')
+        self.kind = kind
+        self.gs_endpoint = gs_endpoint
+        match kind:
+            case "s3":
+                self.address = f'http://{s3_address}:{os.environ[S3MockServer.ENV_PORT]}'
+            case "gs":
+                self.address = gs_endpoint
+            case _:
+                raise RuntimeError(f"Unknown storage kind {kind}")
+        self.bucket_name = _make_bucket_name(test_name)
+        self._create_bucket()
 
     def __repr__(self):
-        return f"[unknown] {self.address}/{self.bucket_name}"
+        return f"[{self.kind}] {self.address}/{self.bucket_name}"
 
     @property
     def type(self):
-        return 'S3'
+        return self.kind.upper()
 
     def create_endpoint_conf(self):
-        return create_conf(self.address, self.region)
+        if self.kind == "s3":
+            return create_conf(self.address, S3MockServer.DEFAULT_REGION)
+        return [{'name': self.address,
+                 'type': 'gs',
+                 'credentials_file': os.environ.get(S3MockServer.ENV_GS_CREDENTIALS) or 'none'}]
 
-    def get_resource(self):
-        """Creates boto3.resource object that can be used to communicate to the given server"""
-        return boto3.resource('s3',
-            endpoint_url=self.address,
-            aws_access_key_id=self.acc_key,
-            aws_secret_access_key=self.secret_key,
-            aws_session_token=None,
-            region_name=self.region,
-            config=boto3.session.Config(signature_version='s3v4'),
-            verify=False
-        )
+    def _bucket_url(self):
+        return f'{self.gs_endpoint}/storage/v1/b/{self.bucket_name}'
+
+    def _object_url(self, key: str):
+        return f'{self._bucket_url()}/o/{urllib.parse.quote(key, safe="")}'
+
+    def _create_bucket(self):
+        response = requests.post(f'{self.gs_endpoint}/storage/v1/b?project=testproject',
+                                 json={'name': self.bucket_name}, timeout=10)
+        response.raise_for_status()
 
     def put_object(self, key: str, body: bytes = b''):
         """Create a single object in the test bucket."""
-        self.get_resource().Bucket(self.bucket_name).put_object(Key=key, Body=body)
+        response = requests.post(f'{self.gs_endpoint}/upload/storage/v1/b/{self.bucket_name}/o',
+                                 params={'uploadType': 'media', 'name': key}, data=body, timeout=60)
+        response.raise_for_status()
+
+    def upload_file(self, path: str, key: str):
+        with open(path, 'rb') as f:
+            self.put_object(key, f.read())
 
     def delete_object(self, key: str):
-        """Delete a single object of the test bucket."""
-        self.get_resource().Object(self.bucket_name, key).delete()
+        requests.delete(self._object_url(key), timeout=10).raise_for_status()
 
     def list_objects(self, prefix: str = '') -> list[StoredObject]:
         """The test bucket's objects whose keys start with the prefix."""
-        return [StoredObject(o.key, o.size, o.e_tag)
-                for o in self.get_resource().Bucket(self.bucket_name).objects.filter(Prefix=prefix)]
-
-    def upload_file(self, path: str, key: str):
-        self.get_resource().Bucket(self.bucket_name).upload_file(path, key)
+        objects, token = [], None
+        while True:
+            params = {'prefix': prefix}
+            if token:
+                params['pageToken'] = token
+            response = requests.get(f'{self._bucket_url()}/o', params=params, timeout=10)
+            response.raise_for_status()
+            listing = response.json()
+            objects += [StoredObject(o['name'], int(o['size']), o['etag']) for o in listing.get('items', [])]
+            token = listing.get('nextPageToken')
+            if not token:
+                return objects
 
     def read_object(self, key: str) -> bytes:
-        return self.get_resource().Object(self.bucket_name, key).get()['Body'].read()
+        response = requests.get(self._object_url(key), params={'alt': 'media'}, timeout=10)
+        response.raise_for_status()
+        return response.content
 
     def copy_object(self, src: str, dst: str):
-        self.get_resource().Object(self.bucket_name, dst).copy_from(
-                CopySource={'Bucket': self.bucket_name, 'Key': src})
-
-    def create_test_bucket(self, test_name: str):
-        """Create a unique per-test bucket using boto3."""
-        self.bucket_name = _make_bucket_name(test_name)
-        create_bucket(self.get_resource(), self.bucket_name)
+        dst_path = f'b/{self.bucket_name}/o/{urllib.parse.quote(dst, safe="")}'
+        response = requests.post(f'{self._object_url(src)}/copyTo/{dst_path}', json={}, timeout=10)
+        response.raise_for_status()
 
     def destroy_test_bucket(self):
-        """Empty and delete the per-test bucket using boto3.
+        """Empty and delete the test bucket.
 
         A no-op once the bucket is gone, so a caller that cannot tell whether
         its deferred destroy was registered may call this and let the callback
@@ -144,10 +168,9 @@ class S3Server:
         if not self.bucket_name:
             return
         try:
-            resource = self.get_resource()
-            bucket = resource.Bucket(self.bucket_name)
-            bucket.objects.all().delete()
-            bucket.delete()
+            for o in self.list_objects():
+                self.delete_object(o.key)
+            requests.delete(self._bucket_url(), timeout=10).raise_for_status()
         except Exception as e:
             # Keep the name so that a retry still has a bucket to delete.
             logging.warning("Failed to destroy test bucket %s: %s", self.bucket_name, e)
@@ -174,111 +197,6 @@ def server_faults(storage: Storage, rule: dict):
         requests.delete(control, params={'group': group}, timeout=10).raise_for_status()
 
 
-class GSFront:
-    def __init__(self, endpoint, bucket_name, credentials_file):
-        self.endpoint = endpoint
-        self.bucket_name = bucket_name
-        self.credentials_file = credentials_file
-
-    @property
-    def address(self):
-        return self.endpoint
-
-    @property
-    def type(self):
-        return 'GS'
-
-    def create_endpoint_conf(self):
-        endpoint = {'name': self.endpoint,
-                    'type': 'gs',
-                    'credentials_file': self.credentials_file if self.credentials_file else 'none'
-                    }
-        return [endpoint]
-
-    def put_object(self, key: str, body: bytes = b''):
-        """Create a single object in the test bucket via the native JSON
-        upload API, as all of the bucket's objects are handled."""
-        url = (f'{self.endpoint}/upload/storage/v1/b/{self.bucket_name}/o'
-               f'?uploadType=media&name={urllib.parse.quote(key, safe="")}')
-        with urllib.request.urlopen(urllib.request.Request(url, data=body, method='POST')) as resp:
-            assert resp.status == 200, f'upload of {key} failed: {resp.status}'
-
-    def delete_object(self, key: str):
-        """Delete a single object of the test bucket via the native JSON API:
-        the S3-compatibility layer of fake-gcs-server rejects single deletes."""
-        url = f'{self.endpoint}/storage/v1/b/{self.bucket_name}/o/{urllib.parse.quote(key, safe="")}'
-        with urllib.request.urlopen(urllib.request.Request(url, method='DELETE')) as resp:
-            assert resp.status in (200, 204), f'delete of {key} failed: {resp.status}'
-
-    def _bucket_url(self):
-        return f'{self.endpoint}/storage/v1/b/{self.bucket_name}'
-
-    def _object_url(self, key: str):
-        return f'{self._bucket_url()}/o/{urllib.parse.quote(key, safe="")}'
-
-    def list_objects(self, prefix: str = '') -> list[StoredObject]:
-        """The test bucket's objects whose keys start with the prefix."""
-        objects, token = [], None
-        while True:
-            params = {'prefix': prefix}
-            if token:
-                params['pageToken'] = token
-            response = requests.get(f'{self._bucket_url()}/o', params=params, timeout=10)
-            response.raise_for_status()
-            listing = response.json()
-            objects += [StoredObject(o['name'], int(o['size']), o['etag']) for o in listing.get('items', [])]
-            token = listing.get('nextPageToken')
-            if not token:
-                return objects
-
-    def upload_file(self, path: str, key: str):
-        with open(path, 'rb') as f:
-            self.put_object(key, f.read())
-
-    def read_object(self, key: str) -> bytes:
-        response = requests.get(self._object_url(key), params={'alt': 'media'}, timeout=10)
-        response.raise_for_status()
-        return response.content
-
-    def copy_object(self, src: str, dst: str):
-        dst_path = f'b/{self.bucket_name}/o/{urllib.parse.quote(dst, safe="")}'
-        response = requests.post(f'{self._object_url(src)}/copyTo/{dst_path}', json={}, timeout=10)
-        response.raise_for_status()
-
-    def create_test_bucket(self, test_name: str):
-        """Create a unique per-test bucket using the GCS JSON API."""
-        self.bucket_name = _make_bucket_name(test_name)
-        response = requests.post(f'{self.endpoint}/storage/v1/b?project=testproject', json={
-            'name': self.bucket_name, 'location': 'US', 'storageClass': 'STANDARD',
-            'iamConfiguration': {
-                'uniformBucketLevelAccess': {
-                    'enabled': True,
-                }
-            }
-        }, timeout=10)
-        if response.status_code not in [200, 201]:
-            raise Exception(f'Could not create test bucket: {response}')
-
-    def destroy_test_bucket(self):
-        """Empty and delete the per-test bucket using the GCS JSON API.
-
-        A no-op once the bucket is gone, see S3Server.destroy_test_bucket().
-        """
-        if not self.bucket_name:
-            return
-        try:
-            for o in self.list_objects():
-                response = requests.delete(self._object_url(o.key), timeout=10)
-                response.raise_for_status()
-            response = requests.delete(self._bucket_url(), timeout=10)
-            response.raise_for_status()
-        except Exception as e:
-            # Keep the name so that a retry still has a bucket to delete.
-            logging.warning("Failed to destroy test bucket %s: %s", self.bucket_name, e)
-            return
-        self.bucket_name = None
-
-
 def upload_dir(storage: Storage, path: str, prefix: str) -> list[str]:
     """Upload every file under path to the test bucket, under prefix; returns the keys."""
     keys = []
@@ -291,58 +209,8 @@ def upload_dir(storage: Storage, path: str, prefix: str) -> list[str]:
     return keys
 
 
-def create_s3_server(pytestconfig):
-    server = None
-    s3_server_address = pytestconfig.getoption('--s3-server-address')
-    s3_server_port = pytestconfig.getoption('--s3-server-port')
-    aws_acc_key = pytestconfig.getoption('--aws-access-key')
-    aws_secret_key = pytestconfig.getoption('--aws-secret-key')
-    aws_region = pytestconfig.getoption('--aws-region')
-    s3_server_bucket = pytestconfig.getoption('--s3-server-bucket')
-
-    default_address = os.environ.get(S3MockServer.ENV_ADDRESS)
-    default_port = os.environ.get(S3MockServer.ENV_PORT)
-    default_acc_key = os.environ.get(S3MockServer.ENV_ACCESS_KEY)
-    default_secret_key = os.environ.get(S3MockServer.ENV_SECRET_KEY)
-    default_region = S3MockServer.DEFAULT_REGION
-    default_bucket = os.environ.get(S3MockServer.ENV_BUCKET)
-
-    # Note: bucket_name passed here is overwritten by create_test_bucket() when
-    # using the s3_server fixture. The --s3-server-bucket option currently only
-    # affects code paths that use server.bucket_name directly without the fixture.
-    if s3_server_address:
-        server = S3Server(s3_server_address,
-                          s3_server_port,
-                          aws_acc_key,
-                          aws_secret_key,
-                          aws_region,
-                          s3_server_bucket)
-    elif default_address:
-        server = S3Server(default_address,
-                          int(default_port),
-                          default_acc_key,
-                          default_secret_key,
-                          default_region,
-                          default_bucket)
-    else:
-        # test.py starts one for the whole run, see start_3rd_party_services().
-        raise RuntimeError(f'No S3 server: pass --s3-server-address or set {S3MockServer.ENV_ADDRESS}')
-    return server
-
-
-def create_gs_server():
-    endpoint = os.environ.get('GS_SERVER_ADDRESS_FOR_TEST')
-    bucket = os.environ.get('GS_BUCKET_FOR_TEST')
-    credentials_file = os.environ.get('GS_CREDENTIALS_FILE')
-
-    if endpoint is None:
-        raise RuntimeError('No GCS server: set GS_SERVER_ADDRESS_FOR_TEST')
-    return GSFront(endpoint, bucket, credentials_file)
-
-
 @pytest.fixture(scope="function")
-def s3_server(request, pytestconfig):
-    server = create_s3_server(pytestconfig)
-    server.create_test_bucket(request.node.name)
+def s3_server(request):
+    server = Storage("s3", request.node.name)
     yield server
     server.destroy_test_bucket()

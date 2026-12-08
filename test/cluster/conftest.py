@@ -23,7 +23,7 @@ from test.cluster.util import FeatureConfig
 from test.pylib.async_cql import run_async
 from test.pylib.connect_options import add_cql_connection_options, add_s3_options
 from test.pylib.encryption_provider import KeyProvider, make_key_provider_factory
-from test.pylib.object_storage import Storage, StorageFactory, StorageKind, create_gs_server, create_s3_server, format_tuples
+from test.pylib.object_storage import Storage, StorageFactory, StorageKind, format_tuples
 from test.pylib.random_tables import RandomTables
 from test.pylib.runner import PHASE_REPORT_KEY, SEASTAR_IO_KEY, ClusterFactory
 from test.pylib.testpy_logs import make_failed_test_dir
@@ -124,15 +124,7 @@ async def object_storage_factory(request: pytest.FixtureRequest,
     harness has disposed of the cluster.
     """
     async def make_object_storage(kind: StorageKind) -> Storage:
-        match kind:
-            case "gs":
-                server = create_gs_server()
-            case "s3":
-                server = create_s3_server(request.config)
-            case _:
-                raise RuntimeError(f"Unknown storage kind {kind}")
-
-        server.create_test_bucket(request.node.name)
+        server = Storage(kind, request.node.name)
 
         # Emptying the bucket while a node is still running can abort an in-flight
         # compaction, tablet migration or streaming operation (SCYLLADB-2471), so
