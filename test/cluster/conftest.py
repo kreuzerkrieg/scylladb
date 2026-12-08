@@ -21,7 +21,7 @@ from cassandra.connection import DRIVER_NAME, DRIVER_VERSION
 from test import TOP_SRC_DIR, MODES_TIMEOUT_FACTOR, path_to
 from test.cluster.util import FeatureConfig
 from test.pylib.async_cql import run_async
-from test.pylib.connect_options import add_cql_connection_options, add_s3_options
+from test.pylib.connect_options import add_cql_connection_options
 from test.pylib.encryption_provider import KeyProvider, make_key_provider_factory
 from test.pylib.object_storage import Storage, StorageFactory, StorageKind, format_tuples
 from test.pylib.random_tables import RandomTables
@@ -72,7 +72,6 @@ async def decode_backtrace(build_mode: str, input: str):
 
 def pytest_addoption(parser):
     add_cql_connection_options(parser)
-    add_s3_options(parser)
     parser.addoption('--skip-internet-dependent-tests', action='store_true', default=False,
                      help='Skip tests which depend on artifacts from the internet')
 
