@@ -87,7 +87,6 @@ async def reload_sstables_via_refresh(manager: ScyllaClusterManager, server, ks:
 async def reload_sstables_via_restore(manager: ScyllaClusterManager, server, ks: str, cf: str, snapshot_dir: str, s3_storage) -> None:
     """Upload the snapshot's sstables to the object store and load them back via the restore API."""
     prefix = f"{ks}/{cf}/{os.path.basename(snapshot_dir)}"
-    bucket = s3_storage.get_resource().Bucket(s3_storage.bucket_name)
     toc_names = []
     for item in os.listdir(snapshot_dir):
         # 'manifest.json' and 'schema.cql' are not sstable components.
@@ -95,7 +94,7 @@ async def reload_sstables_via_restore(manager: ScyllaClusterManager, server, ks:
             continue
         src = os.path.join(snapshot_dir, item)
         if os.path.isfile(src):
-            bucket.upload_file(src, f"{prefix}/{item}")
+            s3_storage.upload_file(src, f"{prefix}/{item}")
             if item.endswith("TOC.txt"):
                 toc_names.append(item)
     assert toc_names, f"no sstables found in the snapshot directory {snapshot_dir}"

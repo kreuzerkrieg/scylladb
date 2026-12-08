@@ -31,7 +31,7 @@ from typing import Iterable, Type, Union
 from cassandra.util import Duration
 import yaml
 
-from test.pylib.object_storage import s3_server
+from test.pylib.object_storage import s3_server, upload_dir
 
 
 def simple_no_clustering_table(cql, keyspace):
@@ -242,18 +242,8 @@ def all_sstables(sstables):
 
 
 def upload_folder_to_s3(folder_path, s3_server):
-    s3_resource = s3_server.get_resource()
-    bucket = s3_resource.Bucket(s3_server.bucket_name)
-    prefix = "just/some/s3/prefix"
-    sstables = []
-    for root, dirs, files in os.walk(folder_path):
-        for file in files:
-            file_path = os.path.join(root, file)
-            s3_key = os.path.join(prefix, os.path.relpath(file_path, folder_path))
-            if file.endswith('-Data.db'):
-                sstables.append(f"s3://{s3_server.bucket_name}/{s3_key}")
-            bucket.upload_file(file_path, s3_key)
-    return sstables
+    keys = upload_dir(s3_server, folder_path, "just/some/s3/prefix")
+    return [f"s3://{s3_server.bucket_name}/{key}" for key in keys if key.endswith('-Data.db')]
 
 
 @pytest.mark.parametrize("what", ["index", "compression-info", "summary", "statistics", "scylla-metadata"])

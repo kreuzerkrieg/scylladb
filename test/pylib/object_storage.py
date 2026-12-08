@@ -118,6 +118,9 @@ class S3Server:
         return [StoredObject(o.key, o.size, o.e_tag)
                 for o in self.get_resource().Bucket(self.bucket_name).objects.filter(Prefix=prefix)]
 
+    def upload_file(self, path: str, key: str):
+        self.get_resource().Bucket(self.bucket_name).upload_file(path, key)
+
     def read_object(self, key: str) -> bytes:
         return self.get_resource().Object(self.bucket_name, key).get()['Body'].read()
 
@@ -228,6 +231,10 @@ class GSFront:
             if not token:
                 return objects
 
+    def upload_file(self, path: str, key: str):
+        with open(path, 'rb') as f:
+            self.put_object(key, f.read())
+
     def read_object(self, key: str) -> bytes:
         response = requests.get(self._object_url(key), params={'alt': 'media'}, timeout=10)
         response.raise_for_status()
@@ -270,6 +277,18 @@ class GSFront:
             logging.warning("Failed to destroy test bucket %s: %s", self.bucket_name, e)
             return
         self.bucket_name = None
+
+
+def upload_dir(storage: Storage, path: str, prefix: str) -> list[str]:
+    """Upload every file under path to the test bucket, under prefix; returns the keys."""
+    keys = []
+    for root, _, files in os.walk(path):
+        for file in files:
+            local_path = os.path.join(root, file)
+            key = f'{prefix}/{os.path.relpath(local_path, path)}'
+            storage.upload_file(local_path, key)
+            keys.append(key)
+    return keys
 
 
 def create_s3_server(pytestconfig):
