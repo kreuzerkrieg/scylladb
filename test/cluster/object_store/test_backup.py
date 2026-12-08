@@ -24,7 +24,7 @@ from test import DEBUG_MODES
 from test.pylib.scylla_cluster_manager import ScyllaClusterManager
 from test.pylib.internal_types import ServerInfo
 from test.cluster.util import wait_for_cql_and_get_hosts, get_replication, new_test_keyspace, new_test_table, reconnect_driver, get_topology_coordinator
-from test.pylib.object_storage import keyspace_options
+from test.pylib.object_storage import keyspace_options, upload_dir
 from test.pylib.rest_client import read_barrier, HTTPError
 from test.pylib.util import unique_name, wait_all, wait_for_view
 from test.pylib.tablets import get_tablet_replica, get_all_tablet_replicas, get_tablet_count
@@ -1959,21 +1959,9 @@ async def test_backup_broken_streaming(manager: ScyllaClusterManager, s3_storage
                          sst_path]).decode())[0]['count']
 
             prefix = unique_name('/test/streaming_')
-            s3_resource = s3_storage.get_resource()
-            bucket = s3_resource.Bucket(s3_storage.bucket_name)
-            sstables = []
-
-            print(f"Uploading files from '{tmp_dir}' to prefix '{prefix}':")
-
-            for root, _, files in os.walk(tmp_dir):
-                for file in files:
-                    if file.endswith("-TOC.txt"):
-                        sstables.append(file)
-                    local_path = os.path.join(root, file)
-                    s3_key = f"{prefix}/{file}"
-
-                    print(f" - Uploading {local_path} to {s3_key}")
-                    bucket.upload_file(local_path, s3_key)
+            print(f"Uploading files from '{tmp_dir}' to prefix '{prefix}'")
+            keys = upload_dir(s3_storage, tmp_dir, prefix)
+            sstables = [os.path.basename(key) for key in keys if key.endswith("-TOC.txt")]
 
         restore_task_id = await manager.api.restore(
             server.ip_addr, keyspace, table,
