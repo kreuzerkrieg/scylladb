@@ -1376,11 +1376,9 @@ async def test_registry_survives_restart(manager: ScyllaClusterManager, s3_stora
         # recording that in the registry - which is to say, in the memtable.
         await manager.api.keyspace_compaction(server.ip_addr, ks)
 
-        bucket = s3_storage.get_resource().Bucket(s3_storage.bucket_name)
-
         async def objects_deleted():
             left = [o.key for sid in doomed
-                    for o in bucket.objects.filter(Prefix=f'sstables/{sid}/')]
+                    for o in s3_storage.list_objects(f'sstables/{sid}/')]
             return True if not left else None
 
         await wait_for(objects_deleted, time.time() + 60)
@@ -1469,8 +1467,7 @@ async def test_registry_sealed_state_survives_ungraceful_restart(manager: Scylla
         assert len(sealed) == 1 and sealed[0].status == 'sealed', \
             f'Expected one sealed entry after the flush, got {sealed}'
         sid = sealed[0].sstable_id
-        bucket = s3_storage.get_resource().Bucket(s3_storage.bucket_name)
-        assert list(bucket.objects.filter(Prefix=f'sstables/{sid}/')), \
+        assert s3_storage.list_objects(f'sstables/{sid}/'), \
             f'Sealed sstable {sid} has no objects'
 
         if stop == 'graceful':
