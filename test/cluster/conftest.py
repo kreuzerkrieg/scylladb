@@ -117,26 +117,20 @@ async def scylla_cluster(request: pytest.FixtureRequest,
 
 @pytest.fixture
 async def object_storage_factory(request: pytest.FixtureRequest,
-                                 suite_log_dir: Path,
                                  scylla_cluster_teardowns: list[TeardownCallback]) -> StorageFactory:
     """A factory of object-storage backends for a test.
 
-    The bucket is destroyed and the server stopped by the scylla_cluster teardowns, that is after the
+    The bucket is destroyed by the scylla_cluster teardowns, that is after the
     harness has disposed of the cluster.
     """
     async def make_object_storage(kind: StorageKind) -> Storage:
         match kind:
             case "gs":
-                server = create_gs_server(suite_log_dir)
+                server = create_gs_server()
             case "s3":
-                server = create_s3_server(request.config, request.getfixturevalue("tmpdir"), suite_log_dir)
+                server = create_s3_server(request.config)
             case _:
                 raise RuntimeError(f"Unknown storage kind {kind}")
-
-        await server.start()
-
-        # Appended first so that it runs last: the bucket delete below needs the server.
-        scylla_cluster_teardowns.append(server.stop)
 
         server.create_test_bucket(request.node.name)
 

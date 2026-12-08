@@ -74,8 +74,7 @@ def _make_bucket_name(test_name: str) -> str:
 
 
 class S3Server:
-    def __init__(self, tempdir: str, address: str, port: int, acc_key: str, secret_key: str, region: str, bucket_name):
-        self.tempdir = tempdir
+    def __init__(self, address: str, port: int, acc_key: str, secret_key: str, region: str, bucket_name):
         self.ip = address
         self.port = port
         self.address = f'http://{self.ip}:{self.port}'
@@ -152,16 +151,6 @@ class S3Server:
             return
         self.bucket_name = None
 
-    async def start(self):
-        pass
-
-    async def stop(self):
-        pass
-
-
-# Keep the old name as an alias for backward compatibility
-S3_Server = S3Server
-
 
 @contextlib.contextmanager
 def server_faults(storage: Storage, rule: dict):
@@ -180,34 +169,6 @@ def server_faults(storage: Storage, rule: dict):
         yield
     finally:
         requests.delete(control, params={'group': group}, timeout=10).raise_for_status()
-
-
-class S3MockWrapper(S3Server):
-    def __init__(self, log_dir):
-        self.server = None
-        self.log_dir = log_dir
-        # Fields are fully initialized by start(); base-class values are
-        # placeholders until then. The server keeps its objects inside the
-        # container, so it has no use for a temporary directory either.
-        super().__init__('', '', 0, '', '', S3MockServer.DEFAULT_REGION, '')
-
-    async def start(self):
-        server = S3MockServer(self.log_dir, logging.getLogger('s3mock'))
-        await server.start()
-        self.server = server
-        self.ip = server.address
-        self.port = server.port
-        self.address = server.uri
-        self.acc_key = server.access_key
-        self.secret_key = server.secret_key
-        self.bucket_name = server.bucket_name
-
-    async def stop(self):
-        if self.server is not None:
-            # Dropped only on success, so that a retry still has a
-            # server to stop.
-            await self.server.stop()
-            self.server = None
 
 
 class GSFront:
@@ -310,38 +271,8 @@ class GSFront:
             return
         self.bucket_name = None
 
-    async def start(self):
-        pass
 
-    async def stop(self):
-        pass
-
-
-class GSMockWrapper(GSFront):
-    """The GCS side of a server of our own, for when the test environment
-    has none."""
-    def __init__(self, log_dir):
-        self.server = None
-        self.log_dir = log_dir
-        # Fields are fully initialized by start().
-        super().__init__(None, None, 'none')
-
-    async def start(self):
-        server = S3MockServer(self.log_dir, logging.getLogger('s3mock'))
-        await server.start()
-        self.server = server
-        self.endpoint = server.gs_uri
-        self.bucket_name = server.bucket_name
-
-    async def stop(self):
-        if self.server is not None:
-            # Dropped only on success, so that a retry still has a
-            # server to stop.
-            await self.server.stop()
-            self.server = None
-
-
-def create_s3_server(pytestconfig, tmpdir, log_dir):
+def create_s3_server(pytestconfig):
     server = None
     s3_server_address = pytestconfig.getoption('--s3-server-address')
     s3_server_port = pytestconfig.getoption('--s3-server-port')
@@ -360,50 +291,39 @@ def create_s3_server(pytestconfig, tmpdir, log_dir):
     # Note: bucket_name passed here is overwritten by create_test_bucket() when
     # using the s3_server fixture. The --s3-server-bucket option currently only
     # affects code paths that use server.bucket_name directly without the fixture.
-    tempdir = tmpdir.strpath
     if s3_server_address:
-        server = S3Server(tempdir,
-                          s3_server_address,
+        server = S3Server(s3_server_address,
                           s3_server_port,
                           aws_acc_key,
                           aws_secret_key,
                           aws_region,
                           s3_server_bucket)
     elif default_address:
-        server = S3Server(tempdir,
-                          default_address,
+        server = S3Server(default_address,
                           int(default_port),
                           default_acc_key,
                           default_secret_key,
                           default_region,
                           default_bucket)
     else:
-        server = S3MockWrapper(log_dir)
+        # test.py starts one for the whole run, see start_3rd_party_services().
+        raise RuntimeError(f'No S3 server: pass --s3-server-address or set {S3MockServer.ENV_ADDRESS}')
     return server
 
 
-def create_gs_server(log_dir):
+def create_gs_server():
     endpoint = os.environ.get('GS_SERVER_ADDRESS_FOR_TEST')
     bucket = os.environ.get('GS_BUCKET_FOR_TEST')
     credentials_file = os.environ.get('GS_CREDENTIALS_FILE')
 
-    # The tests create buckets of their own, so a server is all it takes.
-    if endpoint is not None:
-        return GSFront(endpoint, bucket, credentials_file)
-    return GSMockWrapper(log_dir)
+    if endpoint is None:
+        raise RuntimeError('No GCS server: set GS_SERVER_ADDRESS_FOR_TEST')
+    return GSFront(endpoint, bucket, credentials_file)
 
 
 @pytest.fixture(scope="function")
-async def s3_server(request, pytestconfig, tmpdir, suite_log_dir):
-    server = create_s3_server(pytestconfig, tmpdir, suite_log_dir)
-    await server.start()
-    bucket_created = False
-    try:
-        server.create_test_bucket(request.node.name)
-        bucket_created = True
-        yield server
-    finally:
-        if bucket_created:
-            server.destroy_test_bucket()
-        await server.stop()
-
+def s3_server(request, pytestconfig):
+    server = create_s3_server(pytestconfig)
+    server.create_test_bucket(request.node.name)
+    yield server
+    server.destroy_test_bucket()
