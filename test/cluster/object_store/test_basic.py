@@ -1222,12 +1222,7 @@ async def test_scylla_sstable_layout_of_object_storage_table(manager: ScyllaClus
         sealed = [row for row in res if row.status == 'sealed']
         assert sealed, f'No sealed sstables registered for {ks}.test'
 
-        # the boto3 client only speaks to the s3 server, the gs one rejects its
-        # ListObjects, so the objects are compared where they can be listed and
-        # the registry -- the only metadata a write would go through -- always
         def bucket_contents():
-            if object_storage.type != 's3':
-                return []
             return sorted((o.key, o.size, o.etag) for o in object_storage.list_objects())
 
         before = bucket_contents()
