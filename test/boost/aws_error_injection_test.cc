@@ -29,19 +29,25 @@ enum class failure_policy : uint8_t {
     NEVERENDING_RETRYABLE_FAILURE = 3,
 };
 
+// The test environment's S3 server, Labaz, which takes the failure policies
+// register_policy() sets on its unfuzzed S3 port.
 static uint16_t get_port() {
-    return std::stoi(tests::getenv_safe("MOCK_S3_SERVER_PORT"));
+    return std::stoi(tests::getenv_safe("S3_SERVER_PORT_FOR_TEST"));
 }
 
 static std::string get_address() {
-    return tests::getenv_safe("MOCK_S3_SERVER_HOST");
+    return tests::getenv_safe("S3_SERVER_ADDRESS_FOR_TEST");
+}
+
+static std::string get_bucket() {
+    return tests::getenv_safe("S3_BUCKET_FOR_TEST");
 }
 
 static s3::endpoint_config_ptr make_mock_config() {
     s3::endpoint_config cfg = {
         .port = get_port(),
         .use_https = false,
-        .region = "us-east-1",
+        .region = ::getenv("AWS_DEFAULT_REGION") ? : "local",
     };
     return make_lw_shared<s3::endpoint_config>(std::move(cfg));
 }
@@ -72,7 +78,7 @@ void test_client_upload_file(std::string_view test_name, failure_policy policy, 
         }
     }
 
-    const auto object_name = fmt::format("/{}/{}-{}", "test", test_name, ::getpid());
+    const auto object_name = fmt::format("/{}/{}-{}", get_bucket(), test_name, ::getpid());
     register_policy(object_name, policy);
 
     auto client = s3::client::make(get_address(), make_mock_config());
@@ -115,7 +121,7 @@ SEASTAR_THREAD_TEST_CASE(test_multipart_upload_file_failure_2) {
 }
 
 void do_test_client_multipart_upload(failure_policy policy, bool is_jumbo = false) {
-    const sstring name(fmt::format("/{}/testobject-{}-{}", "test", is_jumbo ? "jumbo" : "large", ::getpid()));
+    const sstring name(fmt::format("/{}/testobject-{}-{}", get_bucket(), is_jumbo ? "jumbo" : "large", ::getpid()));
 
     register_policy(name, policy);
     testlog.info("Make client");
@@ -210,7 +216,7 @@ SEASTAR_THREAD_TEST_CASE(test_multipart_upload_jumbo_sink_failure_2) {
 // key of three fails according to the policy: a transient failure is retried, any other
 // one fails the call and names the key.
 void test_client_delete_objects(std::string_view test_name, failure_policy policy) {
-    const sstring bucket = "test";
+    const sstring bucket = get_bucket();
     std::vector<sstring> keys;
     for (int i = 0; i < 3; i++) {
         keys.push_back(fmt::format("{}-{}-{}", test_name, ::getpid(), i));
@@ -226,7 +232,7 @@ void test_client_delete_objects(std::string_view test_name, failure_policy polic
 // run out, through the same path as any failed request, which adds a prefix
 static auto delete_objects_failed_with(std::string_view reason) {
     return [reason] (const std::exception& e) {
-        return std::string_view(e.what()).contains("Failed to delete 1 of 3 objects from bucket test: ")
+        return std::string_view(e.what()).contains(fmt::format("Failed to delete 1 of 3 objects from bucket {}: ", get_bucket()))
                 && std::string_view(e.what()).ends_with(reason);
     };
 }
