@@ -881,7 +881,7 @@ async def test_restore_tablets(build_mode: str, manager: ScyllaClusterManager, o
 
 @pytest.mark.parametrize("topology", [topo(rf = 2, nodes = 2, racks = 2, dcs = 1)])
 async def test_restore_tablets_completions_do_not_collide(build_mode: str, manager: ScyllaClusterManager,
-                                                          s3_storage, topology):
+                                                          object_storage_factory, topology):
     '''Restoring several tables at once must leave ongoing_restore_requests empty.
 
     Completions landing in the same balancer pass used to overwrite the set one at a time,
@@ -897,7 +897,7 @@ async def test_restore_tablets_completions_do_not_collide(build_mode: str, manag
     The invariant is in the topology coordinator and has nothing to do with the storage
     backend, so this runs on s3 only.
     '''
-    await do_test_restore_tablets(build_mode, manager, s3_storage, topology, 3, 2)
+    await do_test_restore_tablets(build_mode, manager, await object_storage_factory("s3"), topology, 3, 2)
 
     cql = manager.get_cql()
     rows = await cql.run_async(
@@ -1914,9 +1914,9 @@ async def test_restore_with_non_existing_sstable(manager: ScyllaClusterManager, 
         assert 'error' in status and 'Not Found' in status['error']
 
 
-async def test_backup_broken_streaming(manager: ScyllaClusterManager, s3_storage):
+async def test_backup_broken_streaming(manager: ScyllaClusterManager, object_storage):
     # Define configuration for the servers.
-    objconf = s3_storage.create_endpoint_conf()
+    objconf = object_storage.create_endpoint_conf()
     config = {
         'enable_user_defined_functions': False,
         'object_storage_endpoints': objconf,
@@ -1960,12 +1960,12 @@ async def test_backup_broken_streaming(manager: ScyllaClusterManager, s3_storage
 
             prefix = unique_name('/test/streaming_')
             print(f"Uploading files from '{tmp_dir}' to prefix '{prefix}'")
-            keys = upload_dir(s3_storage, tmp_dir, prefix)
+            keys = upload_dir(object_storage, tmp_dir, prefix)
             sstables = [os.path.basename(key) for key in keys if key.endswith("-TOC.txt")]
 
         restore_task_id = await manager.api.restore(
             server.ip_addr, keyspace, table,
-            s3_storage.address, s3_storage.bucket_name,
+            object_storage.address, object_storage.bucket_name,
             prefix, sstables, "node"
         )
 
@@ -3038,12 +3038,11 @@ async def test_restore_tablets_from_another_endpoint(manager: ScyllaClusterManag
         assert 'cannot copy across endpoints' not in str(failure.value)
 
 
-async def test_legacy_restore_into_object_storage_keyspace(manager: ScyllaClusterManager, s3_storage):
+async def test_legacy_restore_into_object_storage_keyspace(manager: ScyllaClusterManager, object_storage):
     '''/storage_service/restore does not support a table on object storage. The request
     must fail before the restore task starts, and the error must point to
     /storage_service/tablets/restore.'''
 
-    object_storage = s3_storage
     topology = topo(rf = 1, nodes = 1, racks = 1, dcs = 1)
     servers, _ = await create_cluster(topology, manager, logger, object_storage)
     cql = manager.get_cql()
@@ -3101,7 +3100,7 @@ def craft_in_place_backup(object_storage, backup_prefix, manifest_key, tag):
         # replicas in it is not a configuration a backup can be restored from.
         topo(rf = 2, nodes = 2, racks = 2, dcs = 1),
     ])
-async def test_restore_tablets_shares_components_left_in_place(build_mode: str, manager: ScyllaClusterManager, s3_storage, topology):
+async def test_restore_tablets_shares_components_left_in_place(build_mode: str, manager: ScyllaClusterManager, object_storage, topology):
     '''Restore of a backup in the unified layout, in the location of the restored table,
     copies nothing. The restore registers each sstable with the sstable_id of the backup
     sstable and adds a node reference. Each replica which restores an sstable adds one
@@ -3109,10 +3108,8 @@ async def test_restore_tablets_shares_components_left_in_place(build_mode: str, 
     keeps the components.
 
     The test creates the backup by hand, because no backup writes the unified layout
-    yet. S3 only: the test creates the backup with the S3 API, and the GCS server of the
-    tests does not provide the S3 API.'''
+    yet.'''
 
-    object_storage = s3_storage
     servers, _ = await create_cluster(topology, manager, logger, object_storage)
     cql = manager.get_cql()
 
@@ -3188,17 +3185,13 @@ async def test_restore_tablets_shares_components_left_in_place(build_mode: str, 
     assert backup_refs <= left.keys(), f'The drop removed backup references: {sorted(backup_refs - left.keys())}'
 
 
-async def test_restore_tablets_fails_when_the_backup_does_not_hold_the_components(build_mode: str, manager: ScyllaClusterManager, s3_storage):
+async def test_restore_tablets_fails_when_the_backup_does_not_hold_the_components(build_mode: str, manager: ScyllaClusterManager, object_storage):
     '''Restore of a backup in the unified layout shares the components, so the backup
     must hold them. Here only another backup holds them. A restore sees
     the same when its backup is dropped while the restore runs. The restore must fail
     and remove its node references and registry entries. The components must stay,
-    because the other backup holds them.
+    because the other backup holds them.'''
 
-    S3 only: the test creates the backup with the S3 API, and the GCS server of the
-    tests does not provide the S3 API.'''
-
-    object_storage = s3_storage
     topology = topo(rf = 1, nodes = 2, racks = 1, dcs = 1)
     servers, _ = await create_cluster(topology, manager, logger, object_storage)
     cql = manager.get_cql()

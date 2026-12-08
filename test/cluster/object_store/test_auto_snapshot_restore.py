@@ -84,7 +84,7 @@ async def reload_sstables_via_refresh(manager: ScyllaClusterManager, server, ks:
     await manager.api.load_new_sstables(server.ip_addr, ks, cf)
 
 
-async def reload_sstables_via_restore(manager: ScyllaClusterManager, server, ks: str, cf: str, snapshot_dir: str, s3_storage) -> None:
+async def reload_sstables_via_restore(manager: ScyllaClusterManager, server, ks: str, cf: str, snapshot_dir: str, object_storage) -> None:
     """Upload the snapshot's sstables to the object store and load them back via the restore API."""
     prefix = f"{ks}/{cf}/{os.path.basename(snapshot_dir)}"
     toc_names = []
@@ -94,18 +94,18 @@ async def reload_sstables_via_restore(manager: ScyllaClusterManager, server, ks:
             continue
         src = os.path.join(snapshot_dir, item)
         if os.path.isfile(src):
-            s3_storage.upload_file(src, f"{prefix}/{item}")
+            object_storage.upload_file(src, f"{prefix}/{item}")
             if item.endswith("TOC.txt"):
                 toc_names.append(item)
     assert toc_names, f"no sstables found in the snapshot directory {snapshot_dir}"
 
     logger.info("Restoring %s.%s from the object store (prefix=%s, sstables=%s)", ks, cf, prefix, toc_names)
-    tid = await manager.api.restore(server.ip_addr, ks, cf, s3_storage.address, s3_storage.bucket_name, prefix, toc_names)
+    tid = await manager.api.restore(server.ip_addr, ks, cf, object_storage.address, object_storage.bucket_name, prefix, toc_names)
     status = await manager.api.wait_task(server.ip_addr, tid)
     assert status is not None and status["state"] == "done", f"restore task did not finish successfully: {status}"
 
 
-async def restore_table_from_auto_snapshot(manager: ScyllaClusterManager, server, cql, ks: str, cf: str, *, load_method: str, s3_storage) -> None:
+async def restore_table_from_auto_snapshot(manager: ScyllaClusterManager, server, cql, ks: str, cf: str, *, load_method: str, object_storage) -> None:
     """
     Restore `ks.cf` from its auto-snapshot: recreate the table from the snapshot's schema.cql and
     reload its data either via 'nodetool refresh' or via the object-store restore API.
@@ -115,23 +115,23 @@ async def restore_table_from_auto_snapshot(manager: ScyllaClusterManager, server
     if load_method == "refresh":
         await reload_sstables_via_refresh(manager, server, ks, cf, snapshot_dir)
     else:
-        await reload_sstables_via_restore(manager, server, ks, cf, snapshot_dir, s3_storage)
+        await reload_sstables_via_restore(manager, server, ks, cf, snapshot_dir, object_storage)
 
 
-async def add_server(manager: ScyllaClusterManager, s3_storage):
+async def add_server(manager: ScyllaClusterManager, object_storage):
     """Start a single node with auto_snapshot on and the object store configured (used by restore)."""
-    config = {"auto_snapshot": True, "object_storage_endpoints": s3_storage.create_endpoint_conf()}
+    config = {"auto_snapshot": True, "object_storage_endpoints": object_storage.create_endpoint_conf()}
     return await manager.server_add(config=config)
 
 
 @pytest.mark.parametrize("load_method", LOAD_METHODS)
-async def test_auto_snapshot_restore_table(manager: ScyllaClusterManager, s3_storage, load_method: str):
+async def test_auto_snapshot_restore_table(manager: ScyllaClusterManager, object_storage, load_method: str):
     """
     Baseline: a table dropped while 'auto_snapshot' is enabled can be fully restored - schema
     included - directly from its snapshot, and the restored data includes a row that was never
     flushed before the drop.
     """
-    server = await add_server(manager, s3_storage)
+    server = await add_server(manager, object_storage)
     cql = manager.get_cql()
 
     async with new_test_keyspace(manager, KEYSPACE_OPTS) as ks:
@@ -146,7 +146,7 @@ async def test_auto_snapshot_restore_table(manager: ScyllaClusterManager, s3_sto
 
         await cql.run_async(f"DROP TABLE {ks}.{cf}")
 
-        await restore_table_from_auto_snapshot(manager, server, cql, ks, cf, load_method=load_method, s3_storage=s3_storage)
+        await restore_table_from_auto_snapshot(manager, server, cql, ks, cf, load_method=load_method, object_storage=object_storage)
 
         rows = {row.key: row for row in await cql.run_async(f"SELECT * FROM {ks}.{cf}")}
         assert rows.keys() == {0, 1}, f"expected keys {{0, 1}} after restore, got {sorted(rows)}"
@@ -155,13 +155,13 @@ async def test_auto_snapshot_restore_table(manager: ScyllaClusterManager, s3_sto
 
 
 @pytest.mark.parametrize("load_method", LOAD_METHODS)
-async def test_auto_snapshot_restore_table_with_dropped_column(manager: ScyllaClusterManager, s3_storage, load_method: str):
+async def test_auto_snapshot_restore_table_with_dropped_column(manager: ScyllaClusterManager, object_storage, load_method: str):
     """
     A column is dropped after some data was flushed. Unless the snapshot's schema.cql records the
     drop (as 'ALTER TABLE ... DROP ... USING TIMESTAMP'), the old sstable becomes unreadable after
     restore. Verify both rows (flushed and unflushed) are restored and the dropped column is gone.
     """
-    server = await add_server(manager, s3_storage)
+    server = await add_server(manager, object_storage)
     cql = manager.get_cql()
 
     async with new_test_keyspace(manager, KEYSPACE_OPTS) as ks:
@@ -181,7 +181,7 @@ async def test_auto_snapshot_restore_table_with_dropped_column(manager: ScyllaCl
 
         await cql.run_async(f"DROP TABLE {ks}.{cf}")
 
-        await restore_table_from_auto_snapshot(manager, server, cql, ks, cf, load_method=load_method, s3_storage=s3_storage)
+        await restore_table_from_auto_snapshot(manager, server, cql, ks, cf, load_method=load_method, object_storage=object_storage)
 
         rows_list = list(await cql.run_async(f"SELECT * FROM {ks}.{cf}"))
         assert rows_list, "no rows returned after restore"
@@ -198,13 +198,13 @@ async def test_auto_snapshot_restore_table_with_dropped_column(manager: ScyllaCl
 
 
 @pytest.mark.parametrize("load_method", LOAD_METHODS)
-async def test_auto_snapshot_restore_table_with_dropped_and_readded_column(manager: ScyllaClusterManager, s3_storage, load_method: str):
+async def test_auto_snapshot_restore_table_with_dropped_and_readded_column(manager: ScyllaClusterManager, object_storage, load_method: str):
     """
     A column is dropped and then re-added. Unless the snapshot's schema.cql records the drop
     timestamp, the value written before the drop is silently resurrected instead of being masked.
     Verify the pre-drop value reads back as null while the post-re-add value survives.
     """
-    server = await add_server(manager, s3_storage)
+    server = await add_server(manager, object_storage)
     cql = manager.get_cql()
 
     async with new_test_keyspace(manager, KEYSPACE_OPTS) as ks:
@@ -224,7 +224,7 @@ async def test_auto_snapshot_restore_table_with_dropped_and_readded_column(manag
 
         await cql.run_async(f"DROP TABLE {ks}.{cf}")
 
-        await restore_table_from_auto_snapshot(manager, server, cql, ks, cf, load_method=load_method, s3_storage=s3_storage)
+        await restore_table_from_auto_snapshot(manager, server, cql, ks, cf, load_method=load_method, object_storage=object_storage)
 
         rows = {row.key: row for row in await cql.run_async(f"SELECT * FROM {ks}.{cf}")}
         assert rows.keys() == {0, 1}, f"expected keys {{0, 1}} after restore, got {sorted(rows)}"

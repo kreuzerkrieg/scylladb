@@ -268,10 +268,12 @@ async def test_misconfigured_storage(manager: ScyllaClusterManager, object_stora
                       f" REPLICATION = {replication_opts} AND STORAGE = {storage_opts};"))
 
 
-async def test_storage_type_endpoint_mismatch(manager: ScyllaClusterManager, s3_storage, gs_storage):
+async def test_storage_type_endpoint_mismatch(manager: ScyllaClusterManager, object_storage_factory):
     '''creating a keyspace whose STORAGE type doesn't match the configured type of the
     given endpoint (S3 endpoint used with type GS, or vice versa) must not be allowed,
     even though the endpoint name itself is known.'''
+    s3_storage = await object_storage_factory("s3")
+    gs_storage = await object_storage_factory("gs")
     objconf = s3_storage.create_endpoint_conf() + gs_storage.create_endpoint_conf()
     cfg = {'enable_user_defined_functions': False,
            'object_storage_endpoints': objconf}
@@ -515,7 +517,7 @@ async def test_create_keyspace_after_config_update(manager: ScyllaClusterManager
     assert rows == {'test_key': 123, 'after_reconfig': 456, 'after_metrics': 789}, f'Unexpected table content: {rows}'
 
 
-async def test_tablet_move_updates_registry(manager: ScyllaClusterManager, s3_storage):
+async def test_tablet_move_updates_registry(manager: ScyllaClusterManager, object_storage):
     """
     Verify that moving a tablet from one node to another correctly
     updates the (node-local) sstables registry: the destination node
@@ -524,12 +526,9 @@ async def test_tablet_move_updates_registry(manager: ScyllaClusterManager, s3_st
 
     Uses a 2-node cluster with RF=1 and a single tablet to ensure
     deterministic placement and movement.
-
-    S3-only: the fake-gcs-server mock breaks tablet
-    streaming over object storage (ifGenerationMatch ignored, SCYLLADB-2044).
     """
     cfg = {
-        'object_storage_endpoints': s3_storage.create_endpoint_conf(),
+        'object_storage_endpoints': object_storage.create_endpoint_conf(),
     }
     servers = await manager.servers_add(2, config=cfg)
     await manager.disable_tablet_balancing()
@@ -543,7 +542,7 @@ async def test_tablet_move_updates_registry(manager: ScyllaClusterManager, s3_st
         host_ids[s] = await manager.get_host_id(s.server_id)
         driver_host[s] = host_by_ip[str(s.rpc_address)]
 
-    ks_opts = keyspace_options(s3_storage, rf=1)
+    ks_opts = keyspace_options(object_storage, rf=1)
     async with new_test_keyspace(manager, ks_opts) as ks:
         await cql.run_async(f"CREATE TABLE {ks}.t1 (pk int PRIMARY KEY, v int) WITH tablets = {{'max_tablet_count': 1}}")
         for i in range(10):
@@ -604,7 +603,7 @@ async def test_tablet_move_updates_registry(manager: ScyllaClusterManager, s3_st
         logger.info("Source registry entries cleaned up successfully")
 
 
-async def test_decommission_migrates_registry(manager: ScyllaClusterManager, s3_storage):
+async def test_decommission_migrates_registry(manager: ScyllaClusterManager, object_storage):
     """
     Verify registry behavior around decommission.
     This test checks that the tablet owned by the decommissioned node is migrated to the surviving node,
@@ -612,12 +611,9 @@ async def test_decommission_migrates_registry(manager: ScyllaClusterManager, s3_
 
     Uses a 2-node cluster with RF=1 and a single tablet so the owner is unambiguous; the
     owner is decommissioned to force a migration.
-
-    S3-only: the fake-gcs-server mock breaks tablet
-    streaming over object storage (ifGenerationMatch ignored, SCYLLADB-2044).
     """
     cfg = {
-        'object_storage_endpoints': s3_storage.create_endpoint_conf(),
+        'object_storage_endpoints': object_storage.create_endpoint_conf(),
     }
     servers = await manager.servers_add(2, config=cfg)
     # Avoid racing with the pre-decommission registry check below.
@@ -632,7 +628,7 @@ async def test_decommission_migrates_registry(manager: ScyllaClusterManager, s3_
     for s in servers:
         host_ids[s] = await manager.get_host_id(s.server_id)
 
-    ks_opts = keyspace_options(s3_storage, rf=1)
+    ks_opts = keyspace_options(object_storage, rf=1)
     async with new_test_keyspace(manager, ks_opts) as ks:
         await cql.run_async(f"CREATE TABLE {ks}.t1 (pk int PRIMARY KEY, v int) WITH tablets = {{'max_tablet_count': 1}}")
         for i in range(10):
@@ -685,7 +681,7 @@ async def test_decommission_migrates_registry(manager: ScyllaClusterManager, s3_
         assert len(rows) == 10, f"Expected 10 rows, got {len(rows)}"
 
 
-async def test_repair_creates_registry_entries(manager: ScyllaClusterManager, s3_storage):
+async def test_repair_creates_registry_entries(manager: ScyllaClusterManager, object_storage):
     """
     Verify that non-incremental (tablet) repair on an object-storage keyspace
     creates sstables registry entries on the repaired node via streaming.
@@ -707,12 +703,9 @@ async def test_repair_creates_registry_entries(manager: ScyllaClusterManager, s3
     FIXME: incremental repair is not supported on object-storage keyspaces
     because object_storage_base does not implement link_with_excluded_components().
     Regular tablet repair uses streaming which works correctly.
-
-    S3-only: the fake-gcs-server mock breaks tablet
-    streaming over object storage (ifGenerationMatch ignored, SCYLLADB-2044).
     """
     cfg = {
-        'object_storage_endpoints': s3_storage.create_endpoint_conf(),
+        'object_storage_endpoints': object_storage.create_endpoint_conf(),
         'rf_rack_valid_keyspaces': False,
         'hinted_handoff_enabled': False,
     }
@@ -732,7 +725,7 @@ async def test_repair_creates_registry_entries(manager: ScyllaClusterManager, s3
     dst_host_id = await manager.get_host_id(dst_node.server_id)
     src_host = host_by_ip[str(src_node.rpc_address)]
 
-    ks_opts = keyspace_options(s3_storage, rf=2)
+    ks_opts = keyspace_options(object_storage, rf=2)
     async with new_test_keyspace(manager, ks_opts) as ks:
         await cql.run_async(f"CREATE TABLE {ks}.t1 (pk int PRIMARY KEY, v int)")
         table_id = await get_table_id(cql, ks, 't1')
@@ -1314,7 +1307,7 @@ async def test_scylla_sstable_dump_scylla_metadata(manager: ScyllaClusterManager
 
 
 @pytest.mark.parametrize('stop', ['graceful', 'kill'])
-async def test_registry_survives_restart(manager: ScyllaClusterManager, s3_storage, stop):
+async def test_registry_survives_restart(manager: ScyllaClusterManager, object_storage, stop):
     """SSTables that compaction deleted must not come back as live registry entries.
 
     The registry lives in system.sstables, which distributed_loader reads while
@@ -1327,7 +1320,7 @@ async def test_registry_survives_restart(manager: ScyllaClusterManager, s3_stora
     Refs: https://scylladb.atlassian.net/browse/SCYLLADB-4603
     """
     cfg = {'enable_user_defined_functions': False,
-           'object_storage_endpoints': s3_storage.create_endpoint_conf()}
+           'object_storage_endpoints': object_storage.create_endpoint_conf()}
     server = await manager.server_add(config=cfg)
     cql = manager.get_cql()
 
@@ -1336,7 +1329,7 @@ async def test_registry_survives_restart(manager: ScyllaClusterManager, s3_stora
     # back, so the two flushes below leave exactly the two the major compaction
     # is meant to consume. compaction_manager::submit() honours the flag while
     # perform_major_compaction() does not, so the explicit compaction still runs.
-    ks_opts = keyspace_options(s3_storage) + " AND tablets = {'initial': 1}"
+    ks_opts = keyspace_options(object_storage) + " AND tablets = {'initial': 1}"
     async with new_test_keyspace(manager, ks_opts) as ks:
         await cql.run_async(f"CREATE TABLE {ks}.test (name text PRIMARY KEY, value int);")
         await manager.api.disable_autocompaction(server.ip_addr, ks, 'test')
@@ -1373,7 +1366,7 @@ async def test_registry_survives_restart(manager: ScyllaClusterManager, s3_stora
 
         async def objects_deleted():
             left = [o.key for sid in doomed
-                    for o in s3_storage.list_objects(f'sstables/{sid}/')]
+                    for o in object_storage.list_objects(f'sstables/{sid}/')]
             return True if not left else None
 
         await wait_for(objects_deleted, time.time() + 60)
@@ -1400,7 +1393,7 @@ async def test_registry_survives_restart(manager: ScyllaClusterManager, s3_stora
 
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
 @pytest.mark.parametrize('stop', ['graceful', 'kill'])
-async def test_registry_sealed_state_survives_ungraceful_restart(manager: ScyllaClusterManager, s3_storage, stop):
+async def test_registry_sealed_state_survives_ungraceful_restart(manager: ScyllaClusterManager, object_storage, stop):
     """A complete sstable must not lose its objects to the startup garbage collector.
 
     The registry entry is created before the sstable's objects are written and
@@ -1412,7 +1405,7 @@ async def test_registry_sealed_state_survives_ungraceful_restart(manager: Scylla
     Refs: https://scylladb.atlassian.net/browse/SCYLLADB-4603
     """
     cfg = {'enable_user_defined_functions': False,
-           'object_storage_endpoints': s3_storage.create_endpoint_conf()}
+           'object_storage_endpoints': object_storage.create_endpoint_conf()}
     server = await manager.server_add(config=cfg)
     cql = manager.get_cql()
 
@@ -1421,7 +1414,7 @@ async def test_registry_sealed_state_survives_ungraceful_restart(manager: Scylla
     # after the restart. Disabling autocompaction through the REST API is not
     # enough: the restarted node does not remember it, and compacts the checked
     # sstable with the one flushed after the commitlog replay.
-    ks_opts = keyspace_options(s3_storage) + " AND tablets = {'initial': 1}"
+    ks_opts = keyspace_options(object_storage) + " AND tablets = {'initial': 1}"
     async with new_test_keyspace(manager, ks_opts) as ks:
         await cql.run_async(f"CREATE TABLE {ks}.test (name text PRIMARY KEY, value int)"
                             " WITH compaction = {'class': 'NullCompactionStrategy'};")
@@ -1462,7 +1455,7 @@ async def test_registry_sealed_state_survives_ungraceful_restart(manager: Scylla
         assert len(sealed) == 1 and sealed[0].status == 'sealed', \
             f'Expected one sealed entry after the flush, got {sealed}'
         sid = sealed[0].sstable_id
-        assert s3_storage.list_objects(f'sstables/{sid}/'), \
+        assert object_storage.list_objects(f'sstables/{sid}/'), \
             f'Sealed sstable {sid} has no objects'
 
         if stop == 'graceful':
