@@ -111,6 +111,10 @@ struct option {
     // an integer option, and the default must fall within it. A db_config option bound to an
     // integral db::config entry narrower than int64_t must declare one that fits the entry's type.
     std::optional<integer_range> valid_range = std::nullopt;
+    // A schema statement can fail without the stored value, so DESCRIBE SCHEMA WITH INTERNALS
+    // emits the option ahead of the schema and not with the config rows, which a restore may
+    // apply late or skip.
+    bool schema_prerequisite = false;
 
     constexpr value_type type() const {
         return static_cast<value_type>(default_value.index());
