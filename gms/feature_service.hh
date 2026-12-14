@@ -217,6 +217,8 @@ public:
     gms::feature tablet_restore_repair { *this, "TABLET_RESTORE_REPAIR"sv };
     // Gates the clear_snapshot_directory RPC verb of the cluster clearsnapshot.
     gms::feature cluster_clear_snapshot { *this, "CLUSTER_CLEAR_SNAPSHOT"sv };
+    // Gates the clear_snapshot_table_directory RPC verb of the cluster clearsnapshot of one table.
+    gms::feature cluster_clear_snapshot_table { *this, "CLUSTER_CLEAR_SNAPSHOT_TABLE"sv };
 
     // Features created at run time rather than declared above: one per cluster config
     // option, from the registry at construction, plus any a test adds. Node-based, so a
