@@ -1589,6 +1589,47 @@ SEASTAR_THREAD_TEST_CASE(test_downloads_have_their_own_pool_s3) {
     BOOST_REQUIRE_EQUAL(sum_s3_metric("s3_evicted_downloads").value_or(0) - evicted_before, 0);
 }
 
+// A skip shorter than utils::http::max_read_through_skip reads through the
+// open response; a longer one ends the response, and the download requests the
+// rest of its range anew (SCYLLADB-5858).
+SEASTAR_THREAD_TEST_CASE(test_download_source_skip_s3) {
+    s3_test_fixture guard([] { return make_s3_client(); });
+    auto cln = guard.client();
+    const auto name = guard.object_path("testobject");
+    auto content = tests::random::get_bytes(4 * utils::http::max_read_through_skip);
+    auto out = output_stream<char>(cln->make_upload_sink(name));
+    out.write(reinterpret_cast<const char*>(content.data()), content.size()).get();
+    out.flush().get();
+    out.close().get();
+
+    const auto gets_before = sum_s3_metric("s3_total_get_requests").value_or(0);
+    auto gets = [&] { return sum_s3_metric("s3_total_get_requests").value_or(0) - gets_before; };
+    auto in = input_stream<char>(cln->make_download_source(name, s3::range{0, content.size()}));
+    auto close = seastar::deferred_close(in);
+    size_t pos = 0;
+    auto read_and_check = [&] {
+        auto buf = in.read().get();
+        BOOST_REQUIRE(!buf.empty());
+        BOOST_REQUIRE(std::memcmp(buf.get(), content.data() + pos, buf.size()) == 0);
+        pos += buf.size();
+    };
+    read_and_check();
+    in.skip(utils::http::max_read_through_skip / 2).get();
+    pos += utils::http::max_read_through_skip / 2;
+    read_and_check();
+    BOOST_REQUIRE_EQUAL(gets(), 1);
+    in.skip(utils::http::max_read_through_skip).get();
+    pos += utils::http::max_read_through_skip;
+    read_and_check();
+    BOOST_REQUIRE_EQUAL(gets(), 2);
+    while (auto buf = in.read().get()) {
+        BOOST_REQUIRE(std::memcmp(buf.get(), content.data() + pos, buf.size()) == 0);
+        pos += buf.size();
+    }
+    BOOST_REQUIRE_EQUAL(pos, content.size());
+    BOOST_REQUIRE_EQUAL(gets(), 2);
+}
+
 void test_object_copy(const client_maker_function& client_maker, std::string_view object_name, size_t chunk_size, size_t chunks) {
     s3_test_fixture guard(client_maker);
     auto cln = guard.client();

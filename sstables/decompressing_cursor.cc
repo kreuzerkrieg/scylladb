@@ -559,7 +559,7 @@ make_decompressing_cursor(shared_sstable sst, disk_read_range range,
             f = tracing::make_traced_file(std::move(f), trace_state, seastar::format("{}:", sst->get_filename()));
         }
         return sst->get_storage().make_data_or_index_source(
-                *sst, component_type::Data, std::move(f), source_start, source_len, std::move(options));
+                *sst, component_type::Data, std::move(f), permit, source_start, source_len, std::move(options));
     };
     return make_decompressing_cursor(decompressing_cursor_source_opener(std::move(opener)), range,
             sst->get_compression().get_compressor(), sst->get_chunk_codec(), file_size,

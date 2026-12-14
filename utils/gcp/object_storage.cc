@@ -1778,6 +1778,15 @@ public:
     {}
 
     future<temporary_buffer<char>> get() override;
+    future<temporary_buffer<char>> skip(uint64_t n) override {
+        if ((_body && n < utils::http::max_read_through_skip) || n > _end - _pos) {
+            return data_source_impl::skip(n);
+        }
+        stop_idling();
+        end_body();
+        _pos += n;
+        return make_ready_future<temporary_buffer<char>>();
+    }
     future<> close() override {
         stop_idling();
         end_body();

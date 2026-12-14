@@ -9,9 +9,19 @@
 #pragma once
 
 #include <boost/intrusive/list.hpp>
+#include <seastar/core/units.hh>
 #include <seastar/http/client.hh>
+#include "seastarx.hh"
 
 namespace utils::http {
+
+// A streaming download skips fewer bytes than this by reading and dropping
+// them; a longer skip ends the response and requests the rest of the range
+// anew. Break-even = rate per connection x time to the first byte of a new
+// request, measured from S3 and GCS under load as ~33 MB/s x ~18 ms = ~0.6 MB,
+// and on an idle node as ~80 MB/s x ~18 ms = ~1.4 MB. Leaning low, because
+// bytes which are read through cost reactor CPU.
+inline constexpr uint64_t max_read_through_skip = 1_MiB;
 
 // The default cap of a pool of streaming downloads (see idle_streams): large,
 // because it bounds only the number of sockets - a download needs a connection

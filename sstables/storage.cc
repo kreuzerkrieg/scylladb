@@ -26,6 +26,7 @@
 
 #include "db/config.hh"
 #include "db/extensions.hh"
+#include "reader_permit.hh"
 #include "sstables/exceptions.hh"
 #include "sstables/object_storage_client.hh"
 #include "sstables/sstable_directory.hh"
@@ -104,7 +105,7 @@ public:
     virtual future<> wipe(sstable& sst, const atomic_deletion* deletion = nullptr) noexcept override;
     virtual future<file> open_component(const sstable& sst, component_type type, open_flags flags, file_open_options options, bool check_integrity) override;
     virtual future<data_sink> make_data_or_index_sink(sstable& sst, component_type type) override;
-    future<data_source> make_data_or_index_source(sstable& sst, component_type type, file f, uint64_t offset, uint64_t len, file_input_stream_options opt) const override;
+    future<data_source> make_data_or_index_source(sstable& sst, component_type type, file f, reader_permit permit, uint64_t offset, uint64_t len, file_input_stream_options opt) const override;
     future<data_source> make_source(sstable& sst, component_type type, file f, uint64_t offset, uint64_t len, file_input_stream_options opt) const override;
     virtual future<data_sink> make_component_sink(sstable& sst, component_type type, open_flags oflags, file_output_stream_options options) override;
     virtual future<> destroy(const sstable& sst) override;
@@ -154,7 +155,7 @@ future<data_sink> filesystem_storage::make_data_or_index_sink(sstable& sst, comp
     }
 }
 
-future<data_source> filesystem_storage::make_data_or_index_source(sstable& sst, component_type type, file f, uint64_t offset, uint64_t len, file_input_stream_options opt) const {
+future<data_source> filesystem_storage::make_data_or_index_source(sstable& sst, component_type type, file f, reader_permit, uint64_t offset, uint64_t len, file_input_stream_options opt) const {
     SCYLLA_ASSERT(type == component_type::Data || type == component_type::Index);
     co_return co_await make_source(sst, type, std::move(f), offset, len, std::move(opt));
 }
@@ -890,7 +891,7 @@ public:
     future<> wipe(sstable& sst, const atomic_deletion* deletion = nullptr) noexcept override;
     future<file> open_component(const sstable& sst, component_type type, open_flags flags, file_open_options options, bool check_integrity) override;
     future<data_sink> make_data_or_index_sink(sstable& sst, component_type type) override;
-    future<data_source> make_data_or_index_source(sstable& sst, component_type type, file f, uint64_t offset, uint64_t len, file_input_stream_options opt) const override;
+    future<data_source> make_data_or_index_source(sstable& sst, component_type type, file f, reader_permit permit, uint64_t offset, uint64_t len, file_input_stream_options opt) const override;
     future<data_source> make_source(sstable& sst, component_type type, file, uint64_t offset, uint64_t len, file_input_stream_options) const override;
 
     future<data_sink> make_component_sink(sstable& sst, component_type type, open_flags oflags, file_output_stream_options options) override;
@@ -1233,20 +1234,67 @@ future<data_sink> object_storage_base::make_data_or_index_sink(sstable& sst, com
     return maybe_wrap_sink(sst, type, make_data_upload_sink(make_object_name(sst, type), object_storage_attributes{}, std::nullopt));
 }
 
+namespace {
+
+// Charges the buffers of a source to a read's permit, as make_tracked_file()
+// does for the reads of a file.
+class tracked_source_impl : public data_source_impl {
+    data_source _src;
+    reader_permit _permit;
+public:
+    tracked_source_impl(data_source src, reader_permit permit) : _src(std::move(src)), _permit(std::move(permit)) {}
+    future<temporary_buffer<char>> get() override {
+        return _src.get().then([this] (temporary_buffer<char> buf) {
+            return track(std::move(buf));
+        });
+    }
+    // A skip may return the rest of a buffer it read through.
+    future<temporary_buffer<char>> skip(uint64_t n) override {
+        return _src.skip(n).then([this] (temporary_buffer<char> buf) {
+            return track(std::move(buf));
+        });
+    }
+private:
+    temporary_buffer<char> track(temporary_buffer<char> buf) {
+        auto units = _permit.consume_memory(buf.size());
+        return make_tracked_temporary_buffer(std::move(buf), std::move(units));
+    }
+    future<> close() override {
+        return _src.close();
+    }
+};
+
+}
+
 future<data_source>
-object_storage_base::make_data_or_index_source(sstable& sst, component_type type, file f, uint64_t offset, uint64_t len, file_input_stream_options options) const {
-    co_return co_await make_source(sst, type, f, offset, len, options);
+object_storage_base::make_data_or_index_source(sstable& sst, component_type type, file f, reader_permit permit, uint64_t offset, uint64_t len, file_input_stream_options options) const {
+    auto read_stored = [client = _client, name = make_object_name(sst, type), as = abort_source()] (uint64_t offset, uint64_t length) {
+        return make_ready_future<data_source>(client->make_ranged_download_source(name, offset, length, as));
+    };
+    auto tracked = [&permit] (data_source src) {
+        return data_source(std::make_unique<tracked_source_impl>(std::move(src), std::move(permit)));
+    };
+    const auto& extensions = sst.manager().file_io_extensions();
+    if (extensions.empty()) {
+        co_return tracked(co_await read_stored(offset, len));
+    }
+    if (extensions.size() == 1) {
+        // The size of the component after the extension's transformation is undone.
+        const uint64_t size = type == component_type::Index ? sst.index_size()
+                : sst.get_compression() ? sst.get_compression().compressed_file_length()
+                : sst.ondisk_data_size();
+        if (auto src = co_await extensions.front()->wrap_ranged_source(sst, type, offset, len, size, std::move(read_stored))) {
+            co_return tracked(std::move(*src));
+        }
+    }
+    // The file is already wrapped with the configured file_io_extensions
+    // (applied at open_component time), so no further wrapping is needed.
+    co_return make_file_data_source(std::move(f), offset, len, std::move(options));
 }
 
 future<data_source>
 object_storage_base::make_source(sstable& sst, component_type type, file f, uint64_t offset, uint64_t len, file_input_stream_options options) const {
-    if (offset == 0) {
-        co_return co_await maybe_wrap_source(sst, type, _client->make_download_source(make_object_name(sst, type), abort_source()), offset, len);
-    }
-    // Reuse the file passed in by the caller.The file is already wrapped with
-    // the configured file_io_extensions (applied at open_component time), so
-    // no further wrapping is needed.
-    co_return make_file_data_source(std::move(f), offset, len, std::move(options));
+    co_return co_await maybe_wrap_source(sst, type, _client->make_download_source(make_object_name(sst, type), abort_source()), offset, len);
 }
 
 future<data_sink> object_storage_base::make_component_sink(sstable& sst, component_type type, open_flags oflags, file_output_stream_options options) {

@@ -386,6 +386,57 @@ async def get_object_storage_written_bytes(server_ip, storage_type: str) -> floa
     return written
 
 
+async def get_object_storage_reads(server_ip, storage_type: str) -> tuple[float, float]:
+    label = storage_type.lower()
+    metrics = await ScyllaMetricsClient().query(server_ip)
+    gets = metrics.get('scylla_object_storage_total_get_requests', {'type': label})
+    read = metrics.get('scylla_object_storage_total_read_bytes', {'type': label})
+    assert gets is not None, f'No scylla_object_storage_total_get_requests for type={label}'
+    assert read is not None, f'No scylla_object_storage_total_read_bytes for type={label}'
+    return gets, read
+
+
+@pytest.mark.parametrize('mode', ['normal', 'encrypted'])
+async def test_sparse_read_of_wide_partition(manager: ScyllaClusterManager, object_storage, tmp_path, mode):
+    '''A read of a few rows far apart in a wide partition skips the rows between
+    them without downloading them (SCYLLADB-5858).'''
+    cfg = {'enable_user_defined_functions': False,
+           'object_storage_endpoints': object_storage.create_endpoint_conf()}
+    if mode == 'encrypted':
+        d = tmp_path / "system_keys"
+        d.mkdir()
+        cfg = cfg | {
+            'system_key_directory': str(d),
+            'user_info_encryption': { 'enabled': True, 'key_provider': 'LocalFileSystemKeyProviderFactory' }
+        }
+    server = await manager.server_add(config=cfg)
+    cql = manager.get_cql()
+    rows = 4096
+    row_size = 1024
+    async with new_test_keyspace(manager, keyspace_options(object_storage, rf=1)) as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (p int, c int, v blob, PRIMARY KEY (p, c));")
+        insert = cql.prepare(f"INSERT INTO {ks}.test (p, c, v) VALUES (0, ?, ?)")
+        # Random values, so that compression doesn't shrink the partition.
+        values = {c: os.urandom(row_size) for c in range(rows)}
+        for start in range(0, rows, 256):
+            await asyncio.gather(*[cql.run_async(insert, (c, values[c])) for c in range(start, min(start + 256, rows))])
+        await manager.api.flush_keyspace(server.ip_addr, ks)
+
+        wanted = [0, rows // 2, rows - 1]
+        gets_before, read_before = await get_object_storage_reads(server.ip_addr, object_storage.type)
+        res = cql.execute(f"SELECT c, v FROM {ks}.test WHERE p = 0 AND c IN ({', '.join(map(str, wanted))}) BYPASS CACHE")
+        assert {r.c: r.v for r in res} == {c: values[c] for c in wanted}
+        gets_after, read_after = await get_object_storage_reads(server.ip_addr, object_storage.type)
+        gets = gets_after - gets_before
+        read = read_after - read_before
+        logger.info(f'The read sent {gets} GETs and read {read} bytes')
+        # The counters must see the read, or the bound below proves nothing.
+        assert gets > 0
+        assert read >= len(wanted) * row_size
+        # Reading through the skipped rows would download most of the partition.
+        assert read < rows * row_size / 4
+
+
 async def create_named_endpoint_keyspace(cql, ks, object_storage, endpoint):
     replication_opts = format_tuples({'class': 'NetworkTopologyStrategy', 'replication_factor': '1'})
     storage_opts = format_tuples(type=f'{object_storage.type}', endpoint=endpoint, bucket=object_storage.bucket_name)

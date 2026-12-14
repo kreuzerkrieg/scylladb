@@ -593,6 +593,35 @@ SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_ranged_download_source_closed_early, 
     BOOST_REQUIRE_EQUAL(gets.retries(), 0);
 }
 
+// A skip shorter than utils::http::max_read_through_skip reads through the
+// open reply; a longer one ends the reply, and the source requests the rest of
+// its range anew (SCYLLADB-5858).
+SEASTAR_FIXTURE_TEST_CASE(test_gcp_storage_ranged_download_source_skip, local_gcs_wrapper, *check_gcp_storage_test_enabled()) {
+    auto [name, content] = co_await create_test_object(*this, 4 * utils::http::max_read_through_skip);
+    get_request_counter gets(client());
+    auto is = input_stream<char>(client().create_ranged_download_source(bucket, name, 0, content.size()));
+    size_t pos = 0;
+    auto read_and_check = [&] () -> future<> {
+        auto buf = co_await is.read();
+        BOOST_REQUIRE(!buf.empty());
+        BOOST_REQUIRE(std::string_view(buf.get(), buf.size()) == std::string_view(content).substr(pos, buf.size()));
+        pos += buf.size();
+    };
+    co_await read_and_check();
+    co_await is.skip(utils::http::max_read_through_skip / 2);
+    pos += utils::http::max_read_through_skip / 2;
+    co_await read_and_check();
+    BOOST_REQUIRE_EQUAL(gets.requests(), 1);
+    co_await is.skip(utils::http::max_read_through_skip);
+    pos += utils::http::max_read_through_skip;
+    co_await read_and_check();
+    BOOST_REQUIRE_EQUAL(gets.requests(), 2);
+    auto rest = co_await read_and_close(std::move(is));
+    BOOST_REQUIRE(rest == std::string_view(content).substr(pos));
+    BOOST_REQUIRE_EQUAL(gets.requests(), 2);
+    BOOST_REQUIRE_EQUAL(gets.retries(), 0);
+}
+
 // A reply which carries the whole object rather than the range - which a range
 // at the object's beginning accepts - still has the rest of the object to read
 // when the range ends. When the rest is short, as here, the transport reads

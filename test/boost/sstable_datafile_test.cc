@@ -303,9 +303,10 @@ SEASTAR_FIXTURE_TEST_CASE(datafile_generation_16_gs, gcs_fixture, *check_run_tes
     return test_datafile_generation_16(test_env_config{ .storage = make_test_object_storage_options("GS") });
 }
 
-// A read at an offset goes through the caller's file, so it fetches only the
-// range asked for instead of streaming the object from there (SCYLLADB-5592).
-static future<> test_object_storage_source_reads_through_file(test_env_config cfg) {
+// A read at an offset requests only its range from the object store, with one
+// request, rather than one through the caller's file for each buffer it reads
+// (SCYLLADB-5858), or the object from there to its end (SCYLLADB-5592).
+static future<> test_object_storage_source_reads_range(test_env_config cfg) {
     class counting_file_impl : public file_impl {
         file _file;
     public:
@@ -362,26 +363,35 @@ static future<> test_object_storage_source_reads_through_file(test_env_config cf
         const uint64_t offset = size / 2;
         const uint64_t len = 100;
         auto counting = make_shared<counting_file_impl>(f);
-        auto src = sst->get_storage().make_data_or_index_source(*sst, component_type::Data, file(counting), offset, len, {}).get();
+        auto permit = env.make_reader_permit();
+        const auto memory_before = permit.consumed_resources().memory;
+        auto src = sst->get_storage().make_data_or_index_source(*sst, component_type::Data, file(counting), permit, offset, len, {}).get();
+        // The source charges its buffers to the permit, as a tracked file would.
+        auto first = src.get().get();
+        BOOST_REQUIRE(!first.empty());
+        BOOST_REQUIRE_GE(permit.consumed_resources().memory, memory_before + first.size());
+        auto read = sstring(first.get(), first.size());
+        first = {};
+        BOOST_REQUIRE_EQUAL(permit.consumed_resources().memory, memory_before);
         auto in = input_stream<char>(std::move(src));
-        auto read = util::read_entire_stream_contiguous(in).get();
+        read += util::read_entire_stream_contiguous(in).get();
         in.close().get();
 
         BOOST_REQUIRE_EQUAL(read, sstring(whole.get() + offset, len));
-        BOOST_REQUIRE_GT(counting->reads, 0);
+        BOOST_REQUIRE_EQUAL(counting->reads, 0);
 
         f.close().get();
         sst->destroy().get();
     }, std::move(cfg));
 }
 
-SEASTAR_TEST_CASE(object_storage_source_reads_through_file_s3, *boost::unit_test::precondition(tests::has_scylla_test_env)
+SEASTAR_TEST_CASE(object_storage_source_reads_range_s3, *boost::unit_test::precondition(tests::has_scylla_test_env)
         *seastar::testing::async_fixture<s3_fixture>()) {
-    return test_object_storage_source_reads_through_file(test_env_config{ .storage = make_test_object_storage_options("S3") });
+    return test_object_storage_source_reads_range(test_env_config{ .storage = make_test_object_storage_options("S3") });
 }
 
-SEASTAR_FIXTURE_TEST_CASE(object_storage_source_reads_through_file_gs, gcs_fixture, *check_run_test_decorator("ENABLE_GCP_STORAGE_TEST", true)) {
-    return test_object_storage_source_reads_through_file(test_env_config{ .storage = make_test_object_storage_options("GS") });
+SEASTAR_FIXTURE_TEST_CASE(object_storage_source_reads_range_gs, gcs_fixture, *check_run_test_decorator("ENABLE_GCP_STORAGE_TEST", true)) {
+    return test_object_storage_source_reads_range(test_env_config{ .storage = make_test_object_storage_options("GS") });
 }
 
 // The number of read requests which the S3 clients of this shard have sent.
@@ -400,9 +410,9 @@ static uint64_t s3_read_requests() {
 
 // Writes two partitions of 10 MiB to an sstable on S3, and checks that a read
 // of one of them - the first in the sstable, or the second - sends a few
-// requests to S3: the streaming download of an S3 object reads it in parts of
-// up to 5 MiB. A request for each buffer of 128 KiB which the sstable reader
-// reads would be about 80 requests.
+// requests to S3: a read of a range of an S3 object streams the range with a
+// single request. A request for each buffer of 128 KiB which the sstable
+// reader reads would be about 80 requests.
 static future<> test_s3_partition_read_requests(bool second_partition) {
     return test_env::do_with_async([second_partition] (test_env& env) {
         auto builder = schema_builder(this_smp_shard_count(), "ks", "test")
@@ -450,10 +460,10 @@ SEASTAR_TEST_CASE(s3_read_first_partition_requests, *boost::unit_test::precondit
     return test_s3_partition_read_requests(false);
 }
 
-// SCYLLADB-5858: a read from the middle of an S3 object sends a request for
-// each buffer.
+// A read from the middle of an S3 object doesn't send a request for each
+// buffer (SCYLLADB-5858).
 SEASTAR_TEST_CASE(s3_read_second_partition_requests, *boost::unit_test::precondition(tests::has_scylla_test_env)
-        *seastar::testing::async_fixture<s3_fixture>() *boost::unit_test::expected_failures(1)) {
+        *seastar::testing::async_fixture<s3_fixture>()) {
     return test_s3_partition_read_requests(true);
 }
 

@@ -2309,6 +2309,15 @@ public:
     {
     }
     virtual future<temporary_buffer<char>> get() override;
+    virtual future<temporary_buffer<char>> skip(uint64_t n) override {
+        if ((_body.has_value() && n < utils::http::max_read_through_skip) || n > _range.length()) {
+            return data_source_impl::skip(n);
+        }
+        stop_idling();
+        end_body();
+        _range += n;
+        return make_ready_future<temporary_buffer<char>>();
+    }
     virtual future<> close() override {
         stop_idling();
         end_body();
