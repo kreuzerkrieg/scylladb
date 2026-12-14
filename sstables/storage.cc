@@ -974,13 +974,6 @@ static object_storage_attributes make_sstable_object_attributes(component_type t
     };
 }
 
-class s3_storage : public object_storage_base {
-public:
-    s3_storage(schema_ptr schema, shared_ptr<sstables::object_storage_client> client, sstring bucket, std::optional<sstring> loc, data_dictionary::storage_options::object_storage_layout layout, seastar::abort_source* as)
-        : object_storage_base("S3", std::move(schema), std::move(client), std::move(bucket), std::move(loc), layout, as)
-    {}
-};
-
 object_name object_storage_base::make_object_name(const sstable& sst, component_type type) const {
     auto comp = sstable_version_constants::get_component_map(sst.get_version()).at(type);
     return make_object_name(sst, std::move(comp), sst.generation());
@@ -1611,7 +1604,7 @@ std::unique_ptr<sstables::storage> make_storage(sstables_manager& manager, schem
         },
         [&] (const data_dictionary::storage_options::object_storage& os) mutable -> std::unique_ptr<sstables::storage> {
             if (s_opts.is_s3_type()) {
-                return std::make_unique<sstables::s3_storage>(schema, manager.get_endpoint_client(os.endpoint), os.bucket, os.location, os.layout, os.abort_source);
+                return std::make_unique<sstables::object_storage_base>("S3", schema, manager.get_endpoint_client(os.endpoint), os.bucket, os.location, os.layout, os.abort_source);
             }
             if (s_opts.is_gs_type()) {
                 return std::make_unique<sstables::object_storage_base>("GS", schema, manager.get_endpoint_client(os.endpoint), os.bucket, os.location, os.layout, os.abort_source);
