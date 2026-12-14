@@ -2388,6 +2388,7 @@ future<temporary_buffer<char>> client::download_source::get() {
                 });
                 temporary_buffer<char> buf = co_await _body->b.read_up_to(_range.length());
                 _range += buf.size();
+                _gc->read_bytes += buf.size();
                 s3l.trace("GET {} got the {}-bytes buffer", _object_name, buf.size());
                 if (buf.empty() || _range.length() == 0) {
                     // The whole range was read: end the response, to free
