@@ -2008,6 +2008,7 @@ db::config::config(std::shared_ptr<db::extensions> exts)
     , _extensions(std::move(exts))
 {
     add_tombstone_gc_extension();
+    object_storage_endpoints.set_live_update_validator(&db::object_storage_endpoint_param::check_update);
 }
 
 db::config::config()
