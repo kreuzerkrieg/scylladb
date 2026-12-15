@@ -525,7 +525,8 @@ storage_manager::config_updater_sync::config_updater_sync(const db::config& cfg,
             auto address = client_address(e);
             auto known = sstm._address_clients.find(address);
             if (addresses.insert(address).second && known != sstm._address_clients.end()) {
-                if (known->second.client) {
+                // An update drops the client's credentials and fetches them again.
+                if (known->second.client && !known->second.cfg.same_client_settings(e)) {
                     known->second.client->update_config_sync(e);
                 }
                 known->second.cfg = e;
