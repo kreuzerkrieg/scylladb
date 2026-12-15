@@ -18,6 +18,7 @@
 #include "cql3/query_processor.hh"
 #include "cql3/untyped_result_set.hh"
 #include "db/cluster_config_registry.hh"
+#include "db/config.hh"
 #include "db/object_storage_endpoint_param.hh"
 #include "db/schema_tables.hh"
 #include "data_dictionary/data_dictionary.hh"
@@ -92,6 +93,17 @@ void validate_object_storage_endpoints_in_use(query_processor& qp, const std::op
     }
 }
 
+// The coordinator checks against its own list, which before the first override is its scylla.yaml
+// list.
+void validate_object_storage_endpoints_update(query_processor& qp, const sstring& value) {
+    try {
+        db::object_storage_endpoint_param::check_update(qp.db().get_config().object_storage_endpoints(),
+                db::object_storage_endpoint_param::parse_list(value));
+    } catch (const std::invalid_argument& e) {
+        throw exceptions::invalid_request_exception(fmt::format("Invalid value for cluster config 'object_storage_endpoints': {}", e.what()));
+    }
+}
+
 // Returns the resolved registry option so callers can canonicalize the value before persisting it.
 const db::cluster_config_registry::option& validate_cluster_option(query_processor& qp, alter_cluster_config_statement::scope scope, std::string_view config_name, const std::optional<sstring>& value) {
     const auto* option = db::cluster_config_registry::find(config_name);
@@ -104,6 +116,9 @@ const db::cluster_config_registry::option& validate_cluster_option(query_process
     const auto& validated = alter_cluster_config_statement::validate_option(scope, config_name, value);
     if (config_name == "object_storage_endpoints") {
         validate_object_storage_endpoints_in_use(qp, value);
+        if (value) {
+            validate_object_storage_endpoints_update(qp, *value);
+        }
     }
     return validated;
 }

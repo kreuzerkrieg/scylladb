@@ -77,6 +77,11 @@ async def test_keyspace_on_endpoint_from_cluster_config(manager: ScyllaClusterMa
     with pytest.raises(InvalidRequest, match="Keyspace 'ks' uses the object storage endpoint 'store': set a list"):
         await cql.run_async('ALTER CLUSTER WITH object_storage_endpoints = null')
 
+    # An endpoint that stays in the list can change only its credentials.
+    changed = json.dumps([{**endpoints[0], 'uri': 'http://127.0.0.1:1'}])
+    with pytest.raises(InvalidRequest, match='endpoint store changes its type, address or region'):
+        await cql.run_async(f"ALTER CLUSTER WITH object_storage_endpoints = '{changed}'")
+
     # Adding an endpoint, and dropping it while unused, leave the client of the open sstables in
     # place, so they stay readable (SCYLLADB-6469).
     extra = endpoints + [{**base, 'name': 'extra', 'uri': base['name']}]
