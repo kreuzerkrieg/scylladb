@@ -191,6 +191,7 @@ public:
         };
         liveness _liveness;
         std::vector<T> _allowed_values;
+        std::function<void (const T& current, const T& next)> _live_update_validator;
         void check_write_allowed(const T& t, config_source src) const;
     protected:
         updateable_value_source<T>& the_value();
@@ -225,6 +226,8 @@ public:
         operator updateable_value<T>() const &;
 
         observer<T> observe(std::function<void (const T&)> callback) const;
+        // Runs before a write from scylla.yaml, CQL or the API and throws to refuse it.
+        void set_live_update_validator(std::function<void (const T& current, const T& next)> validator);
 
         void add_command_line_option(bpo::options_description_easy_init&) override;
         void set_value(const YAML::Node&, config_source) override;
