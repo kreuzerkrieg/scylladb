@@ -372,6 +372,7 @@ public:
         return {.read = _read_bytes, .written = _write_bytes};
     }
     void register_metrics(utils::object_storage_metrics_labels);
+    void unregister_metrics();
     void update_credentials(std::optional<google_credentials>);
     future<> close();
 };
@@ -729,6 +730,10 @@ utils::gcp::storage::client::impl::send_with_retry(const std::string& path, cons
 
 void utils::gcp::storage::client::impl::register_metrics(utils::object_storage_metrics_labels labels) {
     _metrics.emplace(_client, std::move(labels));
+}
+
+void utils::gcp::storage::client::impl::unregister_metrics() {
+    _metrics.reset();
 }
 
 void utils::gcp::storage::client::impl::update_credentials(std::optional<google_credentials> c) {
@@ -1716,6 +1721,10 @@ utils::object_storage_bytes utils::gcp::storage::client::bytes() const {
 
 void utils::gcp::storage::client::register_metrics(utils::object_storage_metrics_labels labels) {
     _impl->register_metrics(std::move(labels));
+}
+
+void utils::gcp::storage::client::unregister_metrics() {
+    _impl->unregister_metrics();
 }
 
 void utils::gcp::storage::client::update_credentials(std::optional<google_credentials> c) {

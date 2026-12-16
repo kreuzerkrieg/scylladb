@@ -141,6 +141,9 @@ public:
             osclog.warn("Not reporting object storage bytes for {}: {}", ep.key(), e.what());
         }
     }
+    void unregister() {
+        _metrics.clear();
+    }
 };
 
 static shared_ptr<s3::client> make_s3_client(const db::object_storage_endpoint_param& ep, std::function<shared_ptr<s3::client>(std::string)> factory, s3::group_connections connections) {
@@ -208,6 +211,10 @@ public:
     }
     void update_group_connections(const s3::group_connections& connections) override {
         _client->update_group_connections(connections);
+    }
+    void unregister_metrics() override {
+        _client->unregister_metrics();
+        _byte_metrics.unregister();
     }
     future<> close() override {
         return _client->close();
@@ -441,6 +448,10 @@ public:
     }
     void update_group_connections(const s3::group_connections&) override {
         // GCS client does not support per-scheduling-group connection budgeting
+    }
+    void unregister_metrics() override {
+        _client->unregister_metrics();
+        _byte_metrics.unregister();
     }
     future<> close() override {
         osclog.info("Closing GCS client...");

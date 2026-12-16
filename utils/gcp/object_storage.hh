@@ -197,6 +197,10 @@ namespace utils::gcp::storage {
          */
         void register_metrics(utils::object_storage_metrics_labels);
         /**
+         * Releases the metrics register_metrics() registered.
+         */
+        void unregister_metrics();
+        /**
          * Replaces the credentials of the requests that start after it. Open files and
          * upload sinks keep working.
          */

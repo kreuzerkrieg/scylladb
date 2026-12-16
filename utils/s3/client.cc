@@ -211,6 +211,16 @@ void client::report_object_storage_metrics(utils::object_storage_metrics_labels 
     }
 }
 
+void client::unregister_metrics() {
+    _metrics_unregistered = true;
+    _object_storage_metrics_labels.reset();
+    _client_metrics.clear();
+    for (auto& [name, gc] : _pools) {
+        gc.metrics.clear();
+        gc.object_storage_metrics.reset();
+    }
+}
+
 static std::unique_ptr<throttling_controller> make_default_throttling_controller() {
     return std::make_unique<aws_throttling_controller>();
 }
@@ -505,7 +515,9 @@ client::group_client& client::find_or_create_client_slow() {
             std::forward_as_tuple(name),
             std::forward_as_tuple(std::move(factory), *max_conn)
         ).first;
-        it->second.register_metrics(it->first, _host);
+        if (!_metrics_unregistered) {
+            it->second.register_metrics(it->first, _host);
+        }
         if (_object_storage_metrics_labels) {
             auto labels = *_object_storage_metrics_labels;
             labels.class_name = it->first;
