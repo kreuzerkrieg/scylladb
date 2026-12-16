@@ -54,6 +54,10 @@ std::optional<aws_error> aws_error::parse(seastar::sstring&& body) {
             error_node = error_node->first_node("Error");
         }
     }
+    if (!error_node && doc->first_node()) {
+        // STS wraps a single error in <ErrorResponse>
+        error_node = doc->first_node()->first_node("Error");
+    }
 
     if (!error_node) {
         return {};
