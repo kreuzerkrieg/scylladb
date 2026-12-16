@@ -134,10 +134,9 @@ public:
                         sm::description("Total number of bytes written to objects"), labels),
             });
         } catch (const seastar::metrics::double_registration& e) {
-            // An endpoint dropped from the configuration keeps its client for as
-            // long as sstables reference it, so a client created after the same
-            // endpoint is added back can find the labels taken. Losing the metrics
-            // is not a reason to fail the operation that created the client.
+            // Two addresses can share a label, as http://host and http://host:80
+            // do. Losing the metrics is not a reason to fail the operation that
+            // created the client.
             osclog.warn("Not reporting object storage bytes for {}: {}", ep.key(), e.what());
         }
     }
