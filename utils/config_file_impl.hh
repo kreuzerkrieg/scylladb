@@ -280,6 +280,14 @@ void utils::config_file::named_value<T>::check_write_allowed(const T& t, config_
                 "ALTER ... WITH {} = <value> at the scope that sets it, or remove that override with = NULL",
                 name(), name()));
     }
+    if (_live_update_validator && (src == config_source::SettingsFile || src == config_source::CQL || src == config_source::API)) {
+        _live_update_validator(the_value().get(), t);
+    }
+}
+
+template<typename T>
+void utils::config_file::named_value<T>::set_live_update_validator(std::function<void (const T& current, const T& next)> validator) {
+    _live_update_validator = std::move(validator);
 }
 
 template<typename T>
@@ -353,7 +361,7 @@ void utils::config_file::named_value<T>::set_value(const YAML::Node& node, confi
     if (previous_src == config_source::SettingsFile && _liveness != liveness::LiveUpdate) {
         return;
     }
-    (*this)(node.as<T>());
+    (*this)(node.as<T>(), config_source::SettingsFile);
     _source = config_source::SettingsFile;
 }
 
