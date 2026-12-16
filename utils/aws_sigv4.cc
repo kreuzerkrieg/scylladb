@@ -10,6 +10,10 @@
 #include "utils/aws_sigv4.hh"
 #include "utils/hashers.hh"
 #include "bytes.hh"
+#include "utils/s3/creds.hh"
+
+#include <seastar/http/request.hh>
+#include <seastar/http/url.hh>
 
 using namespace std::chrono_literals;
 
@@ -109,6 +113,53 @@ std::string get_signature(std::string_view access_key_id, std::string_view secre
     hmac_sha256_digest signature = hmac_sha256(std::string_view(signing_key.data(), signing_key.size()), string_to_sign);
 
     return to_hex(bytes_view(reinterpret_cast<const int8_t*>(signature.data()), signature.size()));
+}
+
+void sign_request(http::request& req, const s3::aws_credentials& creds, std::string_view region, std::string_view service,
+        const utils::chunked_vector<temporary_buffer<char>>* body_content) {
+    auto time_point_str = format_time_point(lowres_system_clock::now());
+    auto time_point_st = time_point_str.substr(0, 8);
+    req._headers["x-amz-date"] = time_point_str;
+    req._headers["x-amz-content-sha256"] = body_content != nullptr ? apply_sha256(*body_content) : "UNSIGNED-PAYLOAD";
+    if (!creds.session_token.empty()) {
+        req._headers["x-amz-security-token"] = creds.session_token;
+    }
+    std::map<std::string_view, std::string_view> signed_headers;
+    sstring signed_headers_list = "";
+    // AWS requires all x-... and Host: headers to be signed, and Content-MD5 too if
+    // the request has it (DeleteObjects does): S3 rejects the request otherwise
+    signed_headers["host"] = req._headers["Host"];
+    if (auto it = req._headers.find("Content-MD5"); it != req._headers.end()) {
+        signed_headers["content-md5"] = it->second;
+    }
+    for (const auto& [name, value] : req._headers) {
+        if (name.starts_with("x-")) {
+            signed_headers[name] = value;
+        }
+    }
+    unsigned header_nr = signed_headers.size();
+    for (const auto& h : signed_headers) {
+        signed_headers_list += seastar::format("{}{}", h.first, header_nr == 1 ? "" : ";");
+        header_nr--;
+    }
+    sstring query_string = "";
+    std::map<std::string_view, std::string_view> query_parameters;
+    for (const auto& q : req.get_query_params()) {
+        query_parameters[q.first] = q.second.back();
+    }
+    unsigned query_nr = query_parameters.size();
+    for (const auto& q : query_parameters) {
+        query_string += seastar::format("{}={}{}", http::internal::url_encode(q.first), http::internal::url_encode(q.second), query_nr == 1 ? "" : "&");
+        query_nr--;
+    }
+    auto sig = get_signature(
+        creds.access_key_id, creds.secret_access_key,
+        req._headers["Host"], req._url, req._method,
+        omit_datestamp_expiration_check,
+        signed_headers_list, signed_headers,
+        body_content,
+        region, service, query_string);
+    req._headers["Authorization"] = seastar::format("AWS4-HMAC-SHA256 Credential={}/{}/{}/{}/aws4_request,SignedHeaders={},Signature={}", creds.access_key_id, time_point_st, region, service, signed_headers_list, sig);
 }
 
 } // aws namespace
