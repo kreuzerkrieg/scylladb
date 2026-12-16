@@ -132,6 +132,23 @@ class InjectingHandler(BaseHTTPRequestHandler):
         self.wfile.write(response)
         return True
 
+    # A role's MaxSessionDuration is 1h unless raised, and STS rejects an AssumeRole asking for more. Sends STS's
+    # error and returns True if an AssumeRole request asks for a longer session.
+    def reject_long_assume_role(self):
+        query = self.parsed_qs()
+        if query.get('Action') != ['AssumeRole'] or int(query.get('DurationSeconds', ['3600'])[0]) <= 3600:
+            return False
+        response = """<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+<Error><Type>Sender</Type><Code>ValidationError</Code><Message>The requested DurationSeconds exceeds the MaxSessionDuration set for this role.</Message></Error>
+</ErrorResponse>""".encode('utf-8')
+        self.send_response(400)
+        self.send_header('Content-Type', 'text/xml')
+        self.send_header('Connection', 'keep-alive')
+        self.send_header('Content-Length', str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+        return True
+
     def do_GET(self):
         content_length = self.headers['Content-Length']
         if content_length:
@@ -163,6 +180,8 @@ class InjectingHandler(BaseHTTPRequestHandler):
         if self.reject_unsigned_headers():
             return
         if self.reject_unsigned_assume_role():
+            return
+        if self.reject_long_assume_role():
             return
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; charset=utf-8')
