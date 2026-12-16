@@ -106,6 +106,8 @@ public:
 
     virtual void update_config_sync(const db::object_storage_endpoint_param&) = 0;
     virtual void update_group_connections(const s3::group_connections&) = 0;
+    // Releases the metrics of this client, so that a new client can take its labels.
+    virtual void unregister_metrics() = 0;
 
     virtual future<> close() = 0;
 };
