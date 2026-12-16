@@ -113,7 +113,8 @@ class storage_manager : public peering_sharded_service<storage_manager> {
     s3::group_connections _group_connections;
     std::unordered_map<sstring, db::object_storage_endpoint_param> _object_storage_endpoints;
     // The clients that talk to the object storage, one per address. Endpoints that
-    // have the same address share one.
+    // have the same address share one. An address dropped from the config keeps its
+    // entry: its client may still be in use, and only stop() closes the clients.
     std::unordered_map<sstring, object_storage_endpoint> _address_clients;
     std::unique_ptr<config_updater_sync> _config_updater;
     std::unique_ptr<connections_updater_sync> _connections_updater;
