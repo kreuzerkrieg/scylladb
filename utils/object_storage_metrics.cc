@@ -73,10 +73,9 @@ utils::http_client_metrics::http_client_metrics(const seastar::http::client& htt
     try {
         _metrics.add_group("object_storage", defs);
     } catch (const seastar::metrics::double_registration& e) {
-        // An endpoint dropped from the configuration keeps its client for as long
-        // as anything references it, so a client created after the same endpoint
-        // is added back can find the labels taken. Reporting metrics is not worth
-        // failing whatever operation created the client.
+        // Two addresses can share a label, as http://host and http://host:80 do.
+        // Reporting metrics is not worth failing whatever operation created the
+        // client.
         oslog.warn("Not reporting object storage metrics for {}: {}", endpoint, e.what());
     }
 }

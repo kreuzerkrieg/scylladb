@@ -287,6 +287,8 @@ future<> storage_manager::stop() {
     // Waits until every table_directories_ref is destroyed, and the removals
     // of directories that they started are done.
     co_await _table_directories_gate.close();
+    // Also closes the clients of addresses dropped from the config: the config
+    // observer keeps their entries, so this is where they are closed.
     for (auto ep : _address_clients) {
         if (ep.second.client != nullptr) {
             co_await ep.second.client->close();
@@ -536,9 +538,6 @@ storage_manager::config_updater_sync::config_updater_sync(const db::config& cfg,
         }
         std::erase_if(sstm._object_storage_endpoints, [&updates](const auto& e) {
             return !updates.contains(e.first);
-        });
-        std::erase_if(sstm._address_clients, [&addresses](const auto& e) {
-            return !addresses.contains(e.first);
         });
     }))
 {}

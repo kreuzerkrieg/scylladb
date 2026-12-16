@@ -422,9 +422,9 @@ void client::group_client::register_metrics(std::string class_name, std::string 
     try {
         metrics.add_group("s3", defs);
     } catch (const seastar::metrics::double_registration& e) {
-        // Reached when a second client serves one endpoint on this shard, which
-        // happens while an endpoint dropped from the configuration is still
-        // referenced. This runs on the request path, so it must not throw.
+        // Reached when a second client serves one host on this shard, as two
+        // endpoints that differ by port alone do. This runs on the request path,
+        // so it must not throw.
         s3l.warn("Not reporting s3 metrics for {}: {}", host, e.what());
     }
 }
