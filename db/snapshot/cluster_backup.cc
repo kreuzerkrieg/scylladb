@@ -15,6 +15,8 @@
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/loop.hh>
 #include <seastar/core/seastar.hh>
+#include <seastar/core/sharded.hh>
+#include <seastar/coroutine/as_future.hh>
 #include <seastar/coroutine/maybe_yield.hh>
 
 #include "cluster_backup.hh"
@@ -865,18 +867,42 @@ db::snapshot::backup_sstables(db::snapshot_ctl& snap, table_id table_id, std::st
             | std::views::chunk(size_t(std::ceil(double(base_names.size())/this_smp_shard_count())))
             | std::ranges::to<std::vector>()
             ;
-    co_await snap.db().invoke_on_all([&](auto& db) -> future<> {
+
+    // Nothing retries a failed file, so the first failure aborts the uploads
+    // of all shards, and it is the one reported.
+    sharded<abort_source> shard_as;
+    co_await shard_as.start();
+    std::exception_ptr first_failure;
+    const auto origin = this_shard_id();
+
+    auto res = co_await coroutine::as_future(snap.db().invoke_on_all([&](auto& db) -> future<> {
         if (this_shard_id() >= chunks.size()) {
             co_return;
         }
         std::exception_ptr p;
+        auto& as = shard_as.local();
+        auto fail = [&] (std::exception_ptr ex) -> future<> {
+            // An upload failing after the abort is its consequence, not its cause.
+            if (as.abort_requested()) {
+                co_return;
+            }
+            co_await smp::submit_to(origin, [&, ex] {
+                if (!first_failure) {
+                    first_failure = ex;
+                }
+                return shard_as.invoke_on_all([] (abort_source& a) {
+                    a.request_abort();
+                });
+            });
+            snap_log.debug("Aborted the backup uploads on all shards after a failed upload");
+        };
 
         auto chunk = chunks[this_shard_id()];
         auto client = snap.sstm().container().local().get_endpoint_client(location.endpoint);
         auto& t = db.find_column_family(table_id);
         auto& manager = db.get_sstables_manager(*t.schema());
 
-        co_await coroutine::parallel_for_each(chunk | std::views::values, [&](const gen_info& info) -> future<>{
+        auto backup_sstable = [&](const gen_info& info) -> future<>{
             auto& id = info.sstable.sstable_id;
             auto table_prefix = fmt::format("{}/{}", location.prefix, id);
 
@@ -893,27 +919,36 @@ db::snapshot::backup_sstables(db::snapshot_ctl& snap, table_id table_id, std::st
             co_await coroutine::parallel_for_each(info.filenames, [&](std::string_view name) -> future<> {
                 auto units = co_await manager.dir_semaphore().get_units(1);
 
-                // Pre-upload break point. For testing abort in actual s3 client usage.
-                co_await utils::get_local_injector().inject("backup_task_pre_upload", utils::wait_for_message(std::chrono::minutes(2)));
-
                 auto component_name = dir / name;
                 auto destination = sstables::object_name(location.bucket, table_prefix, name);
 
-                snap_log.trace("Upload {} to {}", component_name.native(), destination);
-
-                bool error = false;
+                std::exception_ptr error;
 
                 try {
-                    auto exists = co_await client->object_exists(destination);
+                    if (utils::get_local_injector().inject_parameter<unsigned>("backup_task_upload_failure", "shard") == this_shard_id()) {
+                        throw std::runtime_error("injected upload failure");
+                    }
+
+                    // Pre-upload break point. For testing abort in actual s3 client usage.
+                    co_await utils::get_local_injector().inject("backup_task_pre_upload", utils::wait_for_message(std::chrono::minutes(2)));
+
+                    if (as.abort_requested()) {
+                        any_failed = true;
+                        co_return;
+                    }
+
+                    snap_log.trace("Upload {} to {}", component_name.native(), destination);
+
+                    auto exists = co_await client->object_exists(destination, &as);
 
                     if (exists) {
                         snap_log.trace("Object {} already exists. Skipping...", destination);
                     } else {
                         utils::upload_progress dummy;
-                        co_await client->upload_file(component_name, std::move(destination), dummy);
+                        co_await client->upload_file(component_name, std::move(destination), dummy, &as);
                     }
                 } catch (...) {
-                    error = true; // we might have written parts
+                    error = std::current_exception(); // we might have written parts
                     snap_log.error("Error uploading {}: {:t}", component_name.native(), std::current_exception());
                     if (!p) {
                         p = std::current_exception();
@@ -921,6 +956,7 @@ db::snapshot::backup_sstables(db::snapshot_ctl& snap, table_id table_id, std::st
                 }
                 if (error) {
                     any_failed = true;
+                    co_await fail(std::move(error));
                     co_return;
                 }
                 if (use_move) {
@@ -948,10 +984,26 @@ db::snapshot::backup_sstables(db::snapshot_ctl& snap, table_id table_id, std::st
             } catch (...) {
                 snap_log.error("Error marking {} as uploaded: {:t}", id, std::current_exception());
             }
+        };
+
+        co_await coroutine::parallel_for_each(chunk | std::views::values, [&](const gen_info& info) -> future<> {
+            auto f = co_await coroutine::as_future(backup_sstable(info));
+            if (f.failed()) {
+                auto ex = f.get_exception();
+                co_await fail(ex);
+                co_await coroutine::return_exception_ptr(std::move(ex));
+            }
         });
 
         if (p) {
             co_await coroutine::return_exception_ptr(std::move(p));
         }
-    });
+    }));
+
+    co_await shard_as.stop();
+    if (first_failure) {
+        res.ignore_ready_future();
+        co_await coroutine::return_exception_ptr(std::move(first_failure));
+    }
+    co_await std::move(res);
 }

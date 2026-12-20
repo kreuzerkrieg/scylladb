@@ -2971,6 +2971,50 @@ async def test_cluster_snapshot_backup(manager: ScyllaClusterManager, object_sto
     """
     await do_test_snapshot_on_all_nodes(manager, partial(run_cluster_backup, object_storage, 'rapunzel'), object_storage)
 
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_cluster_backup_fails_on_first_failed_upload(manager: ScyllaClusterManager, object_storage):
+    """
+    A failed upload aborts the node's uploads on every shard, and the backup
+    reports that failure (SCYLLADB-7322).
+    """
+    topology = topo(rf=3, nodes=3, racks=3, dcs=1)
+    servers, _ = await create_cluster(topology, manager, logger, object_storage, extra_cmdline=['--smp', '2'])
+    server = servers[0]
+    cql = manager.get_cql()
+    tag = unique_name('snap_')
+
+    async with new_test_keyspace(manager, f"WITH REPLICATION = {{ 'replication_factor' : {topology.rf} }} AND tablets = {{'initial': 4 }}") as ks:
+        async with new_test_table(manager, ks, "pk text primary key, value int", "") as tbl:
+            cf = tbl.split('.')[1]
+            for batch in range(3):
+                await asyncio.gather(*(cql.run_async(f"INSERT INTO {tbl} (pk, value) VALUES ('{batch}-{i}', {i})") for i in range(20)))
+                await asyncio.gather(*(manager.api.flush_keyspace(s.ip_addr, ks) for s in servers))
+            await manager.api.take_cluster_snapshot(server.ip_addr, ks, tag=tag, tables=[cf])
+
+            # On every node, every file stops at the breakpoint, except those on shard 0,
+            # which fail before it.
+            for s in servers:
+                await manager.api.enable_injection(s.ip_addr, 'backup_task_pre_upload', one_shot=False)
+                await manager.api.enable_injection(s.ip_addr, 'backup_task_upload_failure', one_shot=False, parameters={'shard': 0})
+            logs = [await manager.server_open_log(s.server_id) for s in servers]
+            marks = [await log.mark() for log in logs]
+            prefix = unique_name('backup_')
+            tid = await manager.api.backup_cluster_snapshot(server.ip_addr, ks, tag, server.datacenter,
+                                                            object_storage.address, object_storage.bucket_name, prefix, tables=[cf])
+
+            await asyncio.gather(*(log.wait_for('Aborted the backup uploads on all shards after a failed upload', from_mark=mark, timeout=60)
+                                   for log, mark in zip(logs, marks)))
+            for s in servers:
+                await manager.api.message_injection(s.ip_addr, 'backup_task_pre_upload')
+            status = await manager.api.wait_task(server.ip_addr, tid)
+            assert status is not None and status['state'] == 'failed', f'Backup did not fail: {status}'
+            assert 'injected upload failure' in status['error'], f'Unexpected backup error: {status}'
+
+            # The files held at the breakpoint were not uploaded, and the failed
+            # sstables' references were removed.
+            uploaded = bucket_objects(object_storage, f'{prefix}/')
+            assert not uploaded, f'Backup kept uploading after a failure: {sorted(uploaded)}'
+
 @pytest.mark.asyncio
 async def test_cluster_backup_with_auto_snapshot(manager: ScyllaClusterManager, object_storage):
     """
