@@ -292,6 +292,9 @@ future<> storage_manager::stop() {
             co_await ep.second.client->close();
         }
     }
+    for (auto& client : _retired_clients) {
+        co_await client->close();
+    }
 }
 
 void storage_manager::add_address(const db::object_storage_endpoint_param& ep) {
@@ -537,9 +540,18 @@ storage_manager::config_updater_sync::config_updater_sync(const db::config& cfg,
         std::erase_if(sstm._object_storage_endpoints, [&updates](const auto& e) {
             return !updates.contains(e.first);
         });
-        std::erase_if(sstm._address_clients, [&addresses](const auto& e) {
-            return !addresses.contains(e.first);
-        });
+        for (auto it = sstm._address_clients.begin(); it != sstm._address_clients.end();) {
+            if (addresses.contains(it->first)) {
+                ++it;
+                continue;
+            }
+            // A client is never reused across a drop: an entry added back later, under
+            // this address or this name, gets a new client built from its own config.
+            if (auto& client = it->second.client) {
+                sstm._retired_clients.push_back(std::move(client));
+            }
+            it = sstm._address_clients.erase(it);
+        }
     }))
 {}
 
