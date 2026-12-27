@@ -958,10 +958,12 @@ async def do_test_restore_tablets(build_mode: str, manager: ScyllaClusterManager
         # is kept around to assert that the restore leaves it alone. The first destination table
         # declares a column on top of the backed up ones, which the sstables do not carry and
         # which therefore stays null.
-        async with new_test_keyspace(manager, f"WITH replication = {{'class': 'NetworkTopologyStrategy', 'replication_factor': {topology.rf}}}") as dst_ks:
-            async def create_dst_table(idx, cf):
+        dst_ks_opts = f"WITH replication = {{'class': 'NetworkTopologyStrategy', 'replication_factor': {topology.rf}}}"
+        async with new_test_keyspace(manager, dst_ks_opts) as dst_ks:
+            async def create_dst_table(idx, cf, table_id=None):
                 extra_col = ', extra int' if idx == 0 else ''
-                await cql.run_async(f"CREATE TABLE {dst_ks}.{cf}_restored ( pk text primary key, value int{extra_col} );")
+                with_id = f' WITH ID = {table_id}' if table_id else ''
+                await cql.run_async(f"CREATE TABLE {dst_ks}.{cf}_restored ( pk text primary key, value int{extra_col} ){with_id};")
 
             await asyncio.gather(*(create_dst_table(i, cf) for i, cf in enumerate(tables)))
             for cf in tables:
@@ -1043,8 +1045,17 @@ async def do_test_restore_tablets(build_mode: str, manager: ScyllaClusterManager
             if wipe:
                 # The first restore marked every sstable as downloaded. Once the data is gone,
                 # restoring the same snapshot again must download them again (SCYLLADB-4472).
-                for cf in tables:
-                    await cql.run_async(f"TRUNCATE {dst_ks}.{cf}_restored")
+                if wipe == 'recreate_keyspace':
+                    await cql.run_async(f"DROP KEYSPACE {dst_ks}")
+                    await cql.run_async(f"CREATE KEYSPACE {dst_ks} {dst_ks_opts}")
+                    await asyncio.gather(*(create_dst_table(i, cf) for i, cf in enumerate(tables)))
+                for idx, cf in enumerate(tables):
+                    if wipe == 'truncate':
+                        await cql.run_async(f"TRUNCATE {dst_ks}.{cf}_restored")
+                    elif wipe in ('recreate', 'recreate_with_same_id'):
+                        rows = await cql.run_async(f"SELECT id FROM system_schema.tables WHERE keyspace_name = '{dst_ks}' AND table_name = '{cf}_restored'")
+                        await cql.run_async(f"DROP TABLE {dst_ks}.{cf}_restored")
+                        await create_dst_table(idx, cf, rows[0].id if wipe == 'recreate_with_same_id' else None)
                     assert not await cql.run_async(f"SELECT pk FROM {dst_ks}.{cf}_restored;"), f'{dst_ks}.{cf}_restored is not empty after {wipe}'
 
                 await asyncio.gather(*(restore_table(i, cf) for i, cf in enumerate(tables)))
@@ -1059,12 +1070,17 @@ async def do_test_restore_tablets(build_mode: str, manager: ScyllaClusterManager
                 await wait_for(view_repopulated, time.time() + 60)
 
 
-@pytest.mark.parametrize("wipe", ["truncate"])
-async def test_restore_tablets_after_wipe(build_mode: str, manager: ScyllaClusterManager, object_storage, wipe):
-    '''Restore a table, wipe its data and restore the same snapshot again. The second restore
+@pytest.mark.parametrize("wipe, num_tables", [
+        ("truncate", 1),
+        ("recreate", 1),
+        ("recreate_with_same_id", 1),
+        ("recreate_keyspace", 2),  # one reset covers every table of the keyspace
+    ])
+async def test_restore_tablets_after_wipe(build_mode: str, manager: ScyllaClusterManager, object_storage, wipe, num_tables):
+    '''Restore tables, wipe their data and restore the same snapshot again. The second restore
     must not skip the sstables the first one marked as downloaded.'''
     await do_test_restore_tablets(build_mode, manager, object_storage, topo(rf=2, nodes=2, racks=2, dcs=1),
-                                  num_tables=1, num_restore_nodes=1, wipe=wipe)
+                                  num_tables=num_tables, num_restore_nodes=1, wipe=wipe)
 
 
 @pytest.mark.xfail(reason="download_tablet_sstables()'s attach_sstable() hardcodes "
